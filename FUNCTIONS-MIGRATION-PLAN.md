@@ -341,6 +341,16 @@ same daily 22:30 UTC schedule — but the port changed several things:
     helps repeat fetches by the same client);
   - edge caching of feed responses in the worker (short TTL; cache only 200s);
   - rate limiting, and/or requiring an API account for every request.
+- Status: **implemented, not routed** (`supabase/functions/opds/`, BL-17460). XML generation,
+  book filtering, and api-account gating are ported verbatim (the `entities` npm dependency
+  replaced by an equivalent local `encodeXML`). Links use the public URL that the worker passes
+  in `X-Bloom-Public-Url`. Unlike Azure, acquisition feeds are paged in the Parse query
+  (`page=`, 1-based; `OPDS_PAGE_SIZE` = 500 entries, ordered by `objectId`) with RFC 5005
+  `first`/`previous`/`next` links, so one request never loads a whole language. Neither
+  wrangler environment lists `opds` in `SUPABASE_FUNCTIONS` yet: production cutover waits for
+  the worker's edge cache of feed pages and its per-account rate limits (the egress
+  prerequisite below), and the output diff against Azure (`lang`/`tag`/`epub`/`src` matrix)
+  still needs to run on staging.
 
 ### Phase 5 — `stats` (read-only, adds the Postgres dependency)
 - Calls stored procedures in the analytics Postgres DB (read-only user), sometimes seeding a
