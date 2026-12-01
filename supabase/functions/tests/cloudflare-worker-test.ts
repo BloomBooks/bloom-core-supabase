@@ -1132,6 +1132,18 @@ Deno.test({
         assertEquals(JSON.parse(run.logs[0]).status, 429);
       }
     );
+    // The rate limiting in front of pixabay.com sends only Retry-After.
+    await withGateway(
+      () =>
+        new Response("Rate limit exceeded", {
+          status: 429,
+          headers: { "retry-after": "8" },
+        }),
+      async (run) => {
+        const response = await run.get("/v1/gateway/pixabay?q=cat");
+        assertEquals(await response.json(), { code: "busy", retryAfterSeconds: 8 });
+      }
+    );
     // No usable wait from Pixabay: a sensible default, never zero.
     const unusable: Record<string, string>[] = [
       {},

@@ -80,14 +80,17 @@ function normalize(extraPath, query) {
   };
 }
 
-// The number of seconds Pixabay says to wait after a 429, from its
-// X-RateLimit-Reset header, or null when it doesn't say.
+// The number of seconds Pixabay says to wait after a 429, or null when it
+// doesn't say. Its API's own limiter sends X-RateLimit-Reset; the rate limiting
+// in front of pixabay.com answers instead with a plain Retry-After.
 function retryAfter(response) {
-  const reset = Number.parseInt(
-    response.headers.get("x-ratelimit-reset") ?? "",
-    10
-  );
-  return Number.isFinite(reset) ? reset : null;
+  for (const name of ["x-ratelimit-reset", "retry-after"]) {
+    const seconds = Number.parseInt(response.headers.get(name) ?? "", 10);
+    if (Number.isFinite(seconds)) {
+      return seconds;
+    }
+  }
+  return null;
 }
 
 export default {
