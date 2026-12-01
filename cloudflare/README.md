@@ -16,6 +16,85 @@ hostname; everything else passes through to the Azure origin exactly as before.
 For `fs` the worker does more: it also **carries the file bytes** — see
 [fs: the worker carries the file bodies](#fs-the-worker-carries-the-file-bodies).
 
+`/v1/gateway/{service}` is answered by the worker itself: it calls a service we hold a key for,
+so the key never ships in Bloom Desktop — see [The gateway](#the-gateway-v1gatewayservice).
+
+## Deploying: wrangler only
+
+The worker is several files (`worker.js` imports `gateway/*.js`), so **deploy it with Wrangler**,
+which bundles them; pasting `worker.js` into the dashboard editor no longer works. From this
+folder:
+
+```bash
+npx wrangler deploy --env staging   # bloom-api-router-staging
+npx wrangler deploy --env=""        # bloom-api-router (production)
+```
+
+`wrangler.toml` holds the routes, variables, KV bindings and the Workers logs setting. Secrets are
+set separately with `npx wrangler secret put <NAME>` (plus `--env staging`).
+
+## The gateway: `/v1/gateway/{service}`
+
+Desktop calls `https://api.bloomlibrary.org/v1/gateway/{service}?...` instead of the provider, and
+the worker adds our key. The only service so far is **Pixabay** image search
+(`/v1/gateway/pixabay`). Old Desktops never update, so the URL, the parameters, the response and
+the error format are a long-lived contract.
+
+Code: [`gateway/index.js`](gateway/index.js) is the pipeline every request goes through;
+[`gateway/pixabay.js`](gateway/pixabay.js) is Pixabay's module (its settings and how it turns
+Desktop's query into Pixabay's). Adding a service is a module file, one line in the `SERVICES`
+registry, a worker secret, and a sample request in the tests.
+
+The pipeline:
+
+1. Finds the service's module; an unknown service or an extra path is a **404**.
+2. Limits: a rate-limiting rule on the route in the Cloudflare dashboard, which runs before the
+   worker. Nothing in code.
+3. The module turns the request into the provider's parameters, or rejects it (**400**).
+4. Looks in KV (binding `GATEWAY_CACHE`), keyed by a SHA-256 of the service and the normalized
+   parameters (never the key). A KV error counts as a miss.
+5. Builds the provider request from scratch: the module's fixed host, our key from the worker
+   secret, none of the caller's headers, redirects not followed.
+6. A 200 is returned unchanged (the provider's JSON) and stored in KV in the background; errors
+   are never cached. Errors leave as JSON `{ code, retryAfterSeconds? }`: `busy` (429, with
+   `retryAfterSeconds` and `Retry-After`), `badRequest` (400, or 405 for a method other than GET),
+   `unavailable` (anything else, including a missing secret or a provider failure). Provider
+   errors and headers are never relayed. Every response has `Access-Control-Allow-Origin: *`.
+   Each request logs one JSON line: service, cache `hit`/`miss`/`none`, status and, for
+   failures, the reason.
+
+**Pixabay** (`/v1/gateway/pixabay`):
+
+- Takes `q` (trimmed and lowercased; at most 100 characters) and `page` (default 1), or a numeric
+  `id` (the lookup behind a pasted Pixabay link), plus an optional `lang`, kept only if it is one
+  of the [26 languages Pixabay supports](https://pixabay.com/api/docs/) and otherwise `en`. Other
+  parameters are ignored; the worker always sends `safesearch=true` and, for searches,
+  `per_page=20`.
+- Upstream `https://pixabay.com/api/`, key in the `key` query parameter from the worker secret
+  **`PIXABAY_KEY`**.
+- 200s are cached in KV for **12 hours** (`PIXABAY_CACHE_SECONDS`): Pixabay's `webformatURL` links
+  stop working after 24 hours.
+- A Pixabay 429 becomes `{ "code": "busy", "retryAfterSeconds": N }`, N from Pixabay's
+  `X-RateLimit-Reset`.
+
+**Setting it up** (once per worker; staging first):
+
+1. Create a KV namespace for each worker (`npx wrangler kv namespace create gateway-cache`, and
+   again for staging) and put its id in `wrangler.toml` in place of the `TODO-...` placeholder.
+2. `npx wrangler secret put PIXABAY_KEY` (and `--env staging`).
+3. Deploy (above). Workers logs are on in `wrangler.toml` (`[observability]`).
+
+**Verification** (staging shown):
+
+```bash
+# 200 with Pixabay's JSON and Access-Control-Allow-Origin: *; run twice, and the logs show a miss then a hit
+curl -sD - "https://staging-api.bloomlibrary.org/v1/gateway/pixabay?q=cat&page=1"
+# 400 {"code":"badRequest"}
+curl -sD - "https://staging-api.bloomlibrary.org/v1/gateway/pixabay?page=1"
+# 404 {"code":"unavailable"}
+curl -sD - "https://staging-api.bloomlibrary.org/v1/gateway/nosuchservice"
+```
+
 ## fs: the worker carries the file bodies
 
 **Why:** Edge Function response bytes count as uncached Supabase egress. When the `fs` function
@@ -192,7 +271,7 @@ worker can stay; it passes the old function's 200s through.
 
 `supabase/functions/tests/cloudflare-worker-test.ts` unit-tests the worker under Deno (part of
 `pnpm test`). To run the real worker in `workerd` against a locally served function, copy
-`worker.js` and `wrangler.toml` to a scratch folder; in the copy change `url.protocol = "https:"`
+`worker.js`, `gateway/` and `wrangler.toml` to a scratch folder; in the copy change `url.protocol = "https:"`
 and `url.port = ""` to `"http:"` and the function's port, and set
 `SUPABASE_FUNCTIONS_HOST = "localhost"`; run `npx wrangler dev --var
 BLOOM_WORKER_SECRET:<the value in your .env.local>` there and curl
@@ -219,13 +298,15 @@ auth headers get dropped on cross-origin redirects.
 
 ## Files
 
-- [`worker.js`](worker.js) — the worker (ES module, no dependencies, no build step)
-- [`wrangler.toml`](wrangler.toml) — config if you deploy with Wrangler; also the reference for
-  the routes/variables listed below if you use the dashboard
+- [`worker.js`](worker.js) — the worker's entry point and router (ES module, no dependencies)
+- [`gateway/`](gateway/) — the gateway pipeline and one module per service
+- [`wrangler.toml`](wrangler.toml) — the deployment config: routes, variables, KV bindings, logs
 
 ## How they were deployed (reference)
 
-Completed 2026-07-10; kept for reference (e.g. re-creating a worker from scratch). The same
+Completed 2026-07-10; kept for reference (e.g. re-creating a worker from scratch). The worker was
+a single file then; the code-pasting steps below no longer work, so put its code in with
+`npx wrangler deploy` instead (see [Deploying](#deploying-wrangler-only)). The same
 script is deployed twice. **Stage 1** replaced the staging redirect rule on
 `staging-api.bloomlibrary.org` with the worker, pointed at our *staging* Supabase project, where
 we verified the proxying behavior without touching live traffic; **Stage 2** then did the same

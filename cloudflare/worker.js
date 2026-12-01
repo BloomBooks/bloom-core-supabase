@@ -31,7 +31,14 @@
  * BLOOM_WORKER_SECRET this worker adds (see supabaseHeaders). The function
  * and this worker must therefore be deployed together (worker first; see
  * README.md). Files whose version fs reports are cached here (see handleFs).
+ *
+ * /v1/gateway/{service} is not proxied anywhere: the worker itself calls a
+ * service we hold a key for (Pixabay so far), caching results in KV. See
+ * gateway/index.js. The worker is now several files, so deploy it with
+ * wrangler (see README.md).
  */
+
+import { handleGateway } from "./gateway/index.js";
 
 // Function names that have been migrated to Supabase.
 // NOTE: this is the URL path segment, which is not always the repo folder name
@@ -394,7 +401,8 @@ async function handleFs(url, request, supabaseRequestHeaders, fs) {
 }
 
 export default {
-  async fetch(request, env) {
+  // Routes one request: the gateway, a migrated Supabase function, or Azure.
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     url.protocol = "https:";
     url.port = "";
@@ -403,6 +411,11 @@ export default {
     const publicUrl = url.toString();
 
     const match = url.pathname.match(/^\/v1\/([^/]+)(\/.*)?$/);
+
+    // The gateway answers itself; nothing under /v1/gateway reaches Azure.
+    if (match && match[1] === "gateway") {
+      return handleGateway(request, env, ctx, match[2] ?? "");
+    }
 
     if (match && SUPABASE_FUNCTIONS.has(match[1])) {
       // Migrated: rewrite https://<host>/v1/<fn>/<rest>?<query>

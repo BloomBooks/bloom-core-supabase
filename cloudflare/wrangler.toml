@@ -1,8 +1,9 @@
 # Wrangler config for the Bloom API routing worker.
 # Two deployments of the same script:
 #   Staging:    npx wrangler deploy --env staging
-#   Production: npx wrangler deploy
-# (or paste worker.js into the dashboard editor twice — see README.md)
+#   Production: npx wrangler deploy --env=""
+# Deploy with wrangler only: worker.js imports gateway/*.js, which wrangler
+# bundles; pasting worker.js into the dashboard editor no longer works.
 
 name = "bloom-api-router"
 main = "worker.js"
@@ -24,6 +25,18 @@ SUPABASE_FUNCTIONS_HOST = "sekpsuviwfhzzznzrdgx.supabase.co"
 # ORIGIN_HOST deliberately NOT set in production: non-migrated paths fall
 # through to the zone's existing origin config for api.bloomlibrary.org
 # (the Azure Functions app), exactly as today.
+# PIXABAY_KEY (the gateway's Pixabay key) is also an encrypted worker secret:
+# `npx wrangler secret put PIXABAY_KEY`, plus `--env staging` for staging.
+
+# The gateway's cache of provider responses (see gateway/index.js).
+[[kv_namespaces]]
+binding = "GATEWAY_CACHE"
+id = "TODO-production-gateway-cache-namespace-id"
+
+# Workers logs: the gateway logs each request (service, cache hit or miss,
+# status).
+[observability]
+enabled = true
 
 # ---------------------------------------------------------------------------
 # Staging: same script on a test hostname, pointed at the STAGING Supabase
@@ -42,3 +55,11 @@ SUPABASE_FUNCTIONS_HOST = "mwatyhkxsprxgnkcbalq.supabase.co"
 # The Azure Functions app (the DNS target of api.bloomlibrary.org). Needed on
 # staging so non-fs paths on staging-api.bloomlibrary.org reach Azure.
 ORIGIN_HOST = "bloom-functions.azurewebsites.net"
+
+# Not inherited from the top level: staging has its own namespace.
+[[env.staging.kv_namespaces]]
+binding = "GATEWAY_CACHE"
+id = "TODO-staging-gateway-cache-namespace-id"
+
+[env.staging.observability]
+enabled = true
