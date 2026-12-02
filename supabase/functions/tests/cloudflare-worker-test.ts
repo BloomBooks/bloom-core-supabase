@@ -454,6 +454,58 @@ Deno.test({
   },
 });
 
+// Supabase answers social's page as text/plain with nosniff, under a policy
+// that blocks all scripts (see asSocialPage).
+const supabaseTextPlain = (body: string, status: number) => () =>
+  new Response(body, {
+    status,
+    headers: {
+      "content-type": "text/plain",
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "default-src 'none'; sandbox",
+    },
+  });
+
+Deno.test({
+  name: "worker social - serves the page as HTML that may run its script",
+  fn: async () => {
+    await withFetch(supabaseTextPlain("<!DOCTYPE html>", 200), null, async () => {
+      const response = await get("/v1/social?link=x&title=t");
+      assertEquals(response.status, 200);
+      assertEquals(
+        response.headers.get("content-type"),
+        "text/html; charset=utf-8"
+      );
+      assertEquals(
+        response.headers.get("content-security-policy"),
+        "default-src 'none'; script-src 'unsafe-inline'"
+      );
+      assertEquals(await response.text(), "<!DOCTYPE html>");
+    });
+  },
+});
+
+Deno.test({
+  name: "worker social - leaves error messages as plain text",
+  fn: async () => {
+    await withFetch(supabaseTextPlain("Please pass a link", 400), null, async () => {
+      const response = await get("/v1/social?bookId=x");
+      assertEquals(response.status, 400);
+      assertEquals(response.headers.get("content-type"), "text/plain");
+    });
+  },
+});
+
+Deno.test({
+  name: "worker - leaves other functions' content type alone",
+  fn: async () => {
+    await withFetch(supabaseTextPlain("{}", 200), null, async () => {
+      const response = await get("/v1/subscriptionInfo/x");
+      assertEquals(response.headers.get("content-type"), "text/plain");
+    });
+  },
+});
+
 // ---------------------------------------------------------------------------
 // Worker secret: the worker proves itself to fs; clients can't supply it and
 // it never reaches S3
