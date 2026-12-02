@@ -299,12 +299,6 @@ curl -sD - -o /dev/null -H "Range: bytes=0-1023" "https://api.bloomlibrary.org/v
 
 # Azure passthrough unchanged: expect a 404 with a "Request-Context: appId=..." header
 curl -sD - -o /dev/null "https://api.bloomlibrary.org/v1/subscriptionInfo/not-a-real-code"
-
-# social proxies to Supabase: expect HTTP 200, "x-served-by: supabase-edge-runtime",
-# "Content-Type: text/html; charset=utf-8" and a CSP with "script-src 'unsafe-inline'".
-# Check both hosts.
-curl -sD - -o /dev/null "https://api.bloomlibrary.org/v1/social?link=https://bloomlibrary.org/test&title=t"
-curl -sD - -o /dev/null "https://social.bloomlibrary.org/v1/social?link=https://bloomlibrary.org/test&title=t"
 ```
 
 Also load https://bloomlibrary.org and confirm book thumbnails render (they come through
@@ -325,3 +319,26 @@ Each migration phase is a one-line change to the `SUPABASE_FUNCTIONS` list in
 it's possible to give the dev team deploy rights scoped to just these two workers (or a CI API
 token with `Workers Scripts: Edit` on this zone), that would remove the need to involve you for
 each phase.
+
+### Moving `social`
+
+`social` is served on two hosts, so it needs a route as well as the list entry:
+
+1. Add `"social"` to `SUPABASE_FUNCTIONS` in the production worker's code.
+2. Add the route `social.bloomlibrary.org/v1/social*` (as in `wrangler.toml`). Only `social`
+   moves on that host; its other paths keep going to Azure.
+
+Check both hosts. Each should answer 200 with `x-served-by: supabase-edge-runtime`,
+`Content-Type: text/html; charset=utf-8` and a CSP containing `script-src 'unsafe-inline'`,
+and the page should name its own host in `og:url` and send the visitor to the link:
+
+```bash
+for host in api social; do
+  curl -s -D - "https://$host.bloomlibrary.org/v1/social?link=https://bloomlibrary.org/book/test&title=t" \
+    | grep -iE '^HTTP|x-served-by|content-type|content-security-policy|og:url|content="https|window.location'
+done
+```
+
+Then open one of those URLs in a browser: it should land on the book page.
+
+Rollback: remove `"social"` from the list and the `social.bloomlibrary.org` route.
