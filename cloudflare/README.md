@@ -87,8 +87,9 @@ The pipeline:
 
 **Setting it up** (once per worker; staging first):
 
-1. Create a KV namespace for each worker (`npx wrangler kv namespace create gateway-cache`, and
-   again for staging) and put its id in `wrangler.toml` in place of the `TODO-...` placeholder.
+1. Each worker has its own KV namespace, bound as `GATEWAY_CACHE` in `wrangler.toml`. A new
+   worker needs one of its own (`npx wrangler kv namespace create <name>`), with its id in that
+   worker's `kv_namespaces` entry.
 2. `npx wrangler secret put PIXABAY_KEY` (and `--env staging`).
 3. Deploy (above). Workers logs are on in `wrangler.toml` (`[observability]`).
 
