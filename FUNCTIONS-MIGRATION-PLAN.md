@@ -546,8 +546,8 @@ operational, in this order:
    compared against what the Azure timer deletes.
 4. **Ops deploys the production worker** (Stage 2). Production's `SUPABASE_FUNCTIONS` in
    `cloudflare/wrangler.toml` starts with just `fs` and is extended one function at a time as
-   each passes staging verification; each extension is an instant-rollback one-line change. `social` needs no special ordering (see Phase 1), but it also needs a route on its
-   own host ("Moving `social`" in `cloudflare/README.md`).
+   each passes staging verification; each extension is an instant-rollback one-line change.
+   `social` needs no special ordering (see Phase 1), but it also needs a route on its own host ("Moving `social`" in `cloudflare/README.md`).
 5. **Timers**: uncomment the bookCleanup workflow schedule only after step 3's safe-mode
    comparison and after disabling the Azure timer (never both live). Disable the Azure
    contentfulToCrowdin timer once the GitHub cron has succeeded a few days in a row.

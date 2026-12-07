@@ -15,10 +15,9 @@ import {
 
 const kSupabaseHost = "project.supabase.co";
 const kWorkerSecret = "test-worker-secret";
-// Staging's list of functions routed to Supabase.
-const kStagingFunctions = "fs,social,subscriptionInfo";
-const env: Record<string, string> = {
-  SUPABASE_FUNCTIONS: kStagingFunctions,
+const env: Record<string, unknown> = {
+  // The functions these tests route to Supabase.
+  SUPABASE_FUNCTIONS: ["fs", "social", "subscriptionInfo"],
   SUPABASE_FUNCTIONS_HOST: kSupabaseHost,
   BLOOM_WORKER_SECRET: kWorkerSecret,
 };
@@ -77,7 +76,7 @@ async function withFetch(
 const get = (
   path: string,
   init?: RequestInit,
-  workerEnv: Record<string, string> = env
+  workerEnv: Record<string, unknown> = env
 ): Promise<Response> =>
   worker.fetch(
     new Request(`https://api.bloomlibrary.org${path}`, init),
@@ -519,46 +518,34 @@ Deno.test({
 Deno.test({
   name: "worker - each environment's SUPABASE_FUNCTIONS decides what goes to Supabase",
   fn: async () => {
-    // Where each request went: the Supabase host, or the Azure origin.
-    const destinations = async (
-      workerEnv: Record<string, string>,
-      paths: string[]
-    ) => {
-      const hosts: string[] = [];
-      const originalFetch = globalThis.fetch;
-      globalThis.fetch = ((input: string | URL | Request) => {
-        hosts.push(new URL(input instanceof Request ? input.url : input).hostname);
-        return Promise.resolve(new Response("{}"));
-      }) as typeof fetch;
-      try {
-        for (const path of paths) {
-          await get(path, undefined, workerEnv);
-        }
-      } finally {
-        globalThis.fetch = originalFetch;
-      }
+    // The host each request went to (Supabase or the Azure origin), with the
+    // given list of functions routed to Supabase.
+    const destinations = async (functions: unknown) => {
+      let hosts: string[] = [];
+      await withGateway(
+        () => new Response("{}"),
+        async (run) => {
+          await run.get("/v1/social?bookId=x");
+          await run.get("/v1/subscriptionInfo/x");
+          hosts = run.calls.map((call) => new URL(call.url).hostname);
+        },
+        { ORIGIN_HOST: "azure.example.net", SUPABASE_FUNCTIONS: functions }
+      );
       return hosts;
     };
-    const azure = { ORIGIN_HOST: "azure.example.net" };
-    const paths = ["/v1/social?bookId=x", "/v1/subscriptionInfo/x"];
 
-    // Production's list keeps subscriptionInfo on Azure; spaces are ignored.
-    assertEquals(
-      await destinations(
-        { ...env, ...azure, SUPABASE_FUNCTIONS: " fs , social " },
-        paths
-      ),
-      [kSupabaseHost, "azure.example.net"]
-    );
+    // Production's list keeps subscriptionInfo on Azure.
+    assertEquals(await destinations(["fs", "social"]), [
+      kSupabaseHost,
+      "azure.example.net",
+    ]);
     // Staging's list sends both to Supabase.
-    assertEquals(await destinations({ ...env, ...azure }, paths), [
+    assertEquals(await destinations(["fs", "social", "subscriptionInfo"]), [
       kSupabaseHost,
       kSupabaseHost,
     ]);
-    // Without the variable, nothing goes to Supabase.
-    const withoutList: Record<string, string> = { ...env, ...azure };
-    delete withoutList.SUPABASE_FUNCTIONS;
-    assertEquals(await destinations(withoutList, paths), [
+    // Without the list, nothing goes to Supabase.
+    assertEquals(await destinations(undefined), [
       "azure.example.net",
       "azure.example.net",
     ]);
@@ -603,13 +590,11 @@ Deno.test({
       () => new Response("Unauthorized", { status: 401 }),
       null,
       async (c) => {
+        const { BLOOM_WORKER_SECRET: _, ...withoutSecret } = env;
         const response = await get(
           "/v1/fs/upload/validBookId/test.pdf",
           { headers: { "x-bloom-worker-secret": "client-guess" } },
-          {
-            SUPABASE_FUNCTIONS: kStagingFunctions,
-            SUPABASE_FUNCTIONS_HOST: kSupabaseHost,
-          }
+          withoutSecret
         );
         assertEquals(response.status, 401, "fs's 401 passes through");
         assertEquals(c.fnRequest!.headers.get("x-bloom-worker-secret"), null);
@@ -927,7 +912,10 @@ async function withGateway(
   const calls: UpstreamCall[] = [];
   const logs: string[] = [];
   globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
-    calls.push({ url: input.toString(), init: init ?? {} });
+    calls.push({
+      url: input instanceof Request ? input.url : input.toString(),
+      init: init ?? {},
+    });
     return Promise.resolve(upstream());
   }) as typeof fetch;
   console.log = (line: string) => logs.push(line);

@@ -43,18 +43,15 @@
 
 import { handleGateway } from "./gateway/index.js";
 
-// The function names that this environment routes to Supabase, from the
-// SUPABASE_FUNCTIONS variable in wrangler.toml: a comma-separated list, which
-// differs between staging and production. Without the variable nothing is
-// routed to Supabase, so every function stays on Azure.
+// The function names that this environment routes to Supabase: the
+// SUPABASE_FUNCTIONS array in wrangler.toml, which differs between staging and
+// production. Without it nothing is routed to Supabase, so every function
+// stays on Azure.
 // NOTE: a name is the URL path segment, which is not always the repo folder
 // name (e.g. the "subscriptions" function is reached at /v1/subscriptionInfo).
 function supabaseFunctions(env) {
   return new Set(
-    (env.SUPABASE_FUNCTIONS ?? "")
-      .split(",")
-      .map((name) => name.trim())
-      .filter((name) => name !== "")
+    Array.isArray(env.SUPABASE_FUNCTIONS) ? env.SUPABASE_FUNCTIONS : []
   );
 }
 

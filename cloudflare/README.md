@@ -244,8 +244,8 @@ every push to `develop`, to **production** on every push to `main`. So:
 3. **Merge the PR to `develop`** (deploys the redirecting function to staging). Run the
    verification below against `staging-api.bloomlibrary.org`, including the direct-call 401.
 4. **Ops:** add the same value as an encrypted secret on `bloom-api-router` (production; `npx
-   wrangler secret put BLOOM_WORKER_SECRET`) and redeploy with the new `worker.js`, keeping
-   production's own `SUPABASE_FUNCTIONS` list. Verify production fs is unchanged.
+   wrangler secret put BLOOM_WORKER_SECRET`) and redeploy with the new `worker.js`. Verify
+   production fs is unchanged.
 5. **Merge `develop` to `main`** (deploys the function to production). Verify production again,
    then watch the Supabase egress graph drop.
 
@@ -295,8 +295,8 @@ Both workers are live:
 | `bloom-api-router` | `api.bloomlibrary.org/v1/*`, `social.bloomlibrary.org/v1/social*` | `sekpsuviwfhzzznzrdgx.supabase.co` (production project) | (not set — falls through to the zone's origin) |
 
 Each worker routes the functions in its own `SUPABASE_FUNCTIONS` variable in `wrangler.toml` to
-Supabase: production **`fs` and `social`**, staging every function migrated so far. All other `/v1/*` traffic still goes
-to the Azure Functions app. Each function we migrate is a one-line addition — see
+Supabase: production **`fs` and `social`**, staging every function migrated so far. All other
+`/v1/*` traffic still goes to the Azure Functions app. Each function we migrate is a one-line addition — see
 [Ongoing changes](#ongoing-changes-adding-a-function) below.
 
 The workers replaced two 302 **Redirect Rules** (`supabase edge functions` and
