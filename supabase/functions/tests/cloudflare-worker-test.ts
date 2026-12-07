@@ -1273,7 +1273,6 @@ Deno.test({
           "authorization",
           "cookie",
           "x-bloom-worker-secret",
-          "user-agent",
           "x-forwarded-for",
         ]) {
           if (module.key.in === "header" && module.key.name.toLowerCase() === header) {
@@ -1281,6 +1280,12 @@ Deno.test({
           }
           assertEquals(sent.get(header), null, `${name} forwarded ${header}`);
         }
+        // The gateway names itself, never passing on the caller's User-Agent.
+        assertEquals(
+          sent.get("user-agent"),
+          "Bloom/1.0 (+https://bloomlibrary.org)",
+          `${name} did not send the gateway's User-Agent`
+        );
         // The key is sent, but never cached or returned.
         assert(
           call.url.includes(secret) || [...sent.values()].some((v) => v.includes(secret)),

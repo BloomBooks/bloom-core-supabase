@@ -44,6 +44,9 @@ const MAX_RETRY_AFTER_SECONDS = 3600;
 
 const CORS_HEADERS = { "Access-Control-Allow-Origin": "*" };
 
+// How the gateway names itself to providers.
+const GATEWAY_USER_AGENT = "Bloom/1.0 (+https://bloomlibrary.org)";
+
 // A response carrying `body` (a JSON string) with the gateway's headers.
 function jsonResponse(body, status, extraHeaders) {
   return new Response(body, {
@@ -126,13 +129,15 @@ function writeCache(env, ctx, cacheKey, body, seconds) {
 
 // The provider request a module gets unless it brings its own: a GET to its
 // upstreamUrl with the parameters in the query, the key placed as the module
-// says, and only an Accept header. Returns { url, method?, headers?, body? }.
+// says, and only Accept and User-Agent headers. Providers' security layers may
+// treat a request with no User-Agent as a bot (Pixabay asked us to send one).
+// Returns { url, method?, headers?, body? }.
 function defaultBuildRequest(module, params, key) {
   const url = new URL(module.upstreamUrl);
   for (const [name, value] of Object.entries(params)) {
     url.searchParams.set(name, value);
   }
-  const headers = { Accept: "application/json" };
+  const headers = { Accept: "application/json", "User-Agent": GATEWAY_USER_AGENT };
   if (module.key.in === "query") {
     url.searchParams.set(module.key.name, key);
   } else {
