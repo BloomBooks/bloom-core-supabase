@@ -33,3 +33,6 @@ build/
 
 *.bak
 *.orig
+# Cloudflare worker: local wrangler state and secrets for wrangler dev
+cloudflare/.dev.vars
+cloudflare/.wrangler/

@@ -54,23 +54,10 @@ Code: [`gateway/index.js`](gateway/index.js) is the pipeline every request goes 
 Desktop's query into Pixabay's). Adding a service is a module file, one line in the `SERVICES`
 registry, a worker secret, and a sample request in the tests.
 
-The pipeline:
-
-1. Finds the service's module; an unknown service or an extra path is a **404**.
-2. Limits: a rate-limiting rule on the route in the Cloudflare dashboard, which runs before the
-   worker. Nothing in code.
-3. The module turns the request into the provider's parameters, or rejects it (**400**).
-4. Looks in KV (binding `GATEWAY_CACHE`), keyed by a SHA-256 of the service and the normalized
-   parameters (never the key). A KV error counts as a miss.
-5. Builds the provider request from scratch: the module's fixed host, our key from the worker
-   secret, none of the caller's headers, redirects not followed.
-6. A 200 is returned unchanged (the provider's JSON) and stored in KV in the background; errors
-   are never cached. Errors leave as JSON `{ code, retryAfterSeconds? }`: `busy` (429, with
-   `retryAfterSeconds` and `Retry-After`), `badRequest` (400, or 405 for a method other than GET),
-   `unavailable` (anything else, including a missing secret or a provider failure). Provider
-   errors and headers are never relayed. Every response has `Access-Control-Allow-Origin: *`.
-   Each request logs one JSON line: service, cache `hit`/`miss`/`none`, status and, for
-   failures, the reason.
+How a request goes through the pipeline (the cache, the provider request built from scratch,
+the error format `{ code, retryAfterSeconds? }` and the log line) is described in
+[`gateway/index.js`](gateway/index.js). Rate limits are a rate-limiting rule on the route in the
+Cloudflare dashboard, which runs before the worker; nothing in code.
 
 **Pixabay** (`/v1/gateway/pixabay`):
 

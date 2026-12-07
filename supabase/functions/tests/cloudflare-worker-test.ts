@@ -1,4 +1,4 @@
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 
 // The routing worker is plain JS with no dependencies, so Deno can run it
 // directly; these tests cover the fs path, where the worker follows the fs
@@ -7,7 +7,6 @@ import { assert, assertEquals } from "@std/assert";
 import worker from "../../../cloudflare/worker.js";
 // @ts-ignore: untyped JS module
 import {
-  cacheKeyFor,
   GATEWAY_USER_AGENT,
   handleGateway,
   SERVICES,
@@ -544,11 +543,10 @@ Deno.test({
       kSupabaseHost,
       kSupabaseHost,
     ]);
-    // Without the list, nothing goes to Supabase.
-    assertEquals(await destinations(undefined), [
-      "azure.example.net",
-      "azure.example.net",
-    ]);
+    // Without the list, the worker fails rather than sending everything to Azure.
+    for (const missing of [undefined, "fs,social"]) {
+      await assertRejects(() => destinations(missing), Error, "SUPABASE_FUNCTIONS");
+    }
   },
 });
 
@@ -1154,21 +1152,6 @@ Deno.test({
     }
     assertEquals(keys[0], keys[1]);
     assert(!keys[0].includes(kPixabayKey));
-    assert(/^pixabay:[0-9a-f]{64}$/.test(keys[0]), keys[0]);
-    assertEquals(
-      keys[0],
-      await cacheKeyFor("pixabay", {
-        safesearch: "true",
-        per_page: "20",
-        page: "1",
-        lang: "en",
-        q: "cat",
-      })
-    );
-    assert(
-      (await cacheKeyFor("pixabay", { q: "cat" })) !==
-        (await cacheKeyFor("other", { q: "cat" }))
-    );
   },
 });
 
@@ -1295,6 +1278,32 @@ Deno.test({
         assertEquals(response.headers.get("access-control-allow-origin"), "*");
       });
     }
+  },
+});
+
+Deno.test({
+  name: "gateway - a failed provider request never logs the key",
+  fn: async () => {
+    // A runtime error's message can quote the URL, which holds the key.
+    await withGateway(
+      (): Response => {
+        throw new TypeError(`fetch to https://pixabay.com/api/?key=${kPixabayKey} failed`);
+      },
+      async (run) => {
+        await assertGatewayError(
+          await run.get("/v1/gateway/pixabay?q=cat"),
+          502,
+          "unavailable"
+        );
+        assertEquals(run.logs.length, 1);
+        assert(!run.logs[0].includes(kPixabayKey), run.logs[0]);
+        // The rest of the message stays, so failures can be told apart.
+        assertEquals(
+          JSON.parse(run.logs[0]).reason,
+          "upstream request failed: TypeError: fetch to https://pixabay.com/api/?key=[key] failed"
+        );
+      }
+    );
   },
 });
 

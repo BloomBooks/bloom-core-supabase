@@ -15,8 +15,8 @@
  *                 turns the caller's request into the provider's parameters:
  *                 returns { params } or { error, notFound? }
  *   buildRequest(module, params, key)   optional; see defaultBuildRequest
- *   retryAfter(response)                optional; the wait in seconds, or
- *                                       null to fall back on defaultRetryAfter
+ *   retryAfterHeader  optional; a header in which the provider gives the wait
+ *                     after a 429, in seconds, read before Retry-After
  *
  * A module only returns data and never calls the provider itself, so the
  * pipeline's rules hold for every service: no caller headers forwarded,
@@ -81,13 +81,11 @@ function logRequest(service, cache, status, reason) {
 }
 
 // The KV key for a request: a hash of the service and its normalized
-// parameters (sorted, so their order doesn't matter). The provider key is
-// never among the parameters, so it can't end up in KV.
-export async function cacheKeyFor(service, params) {
-  const canonical = JSON.stringify([
-    service,
-    Object.entries(params).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-  ]);
+// parameters. A module builds its parameters in a fixed order, so equal
+// requests give equal keys. The provider key is never among the parameters,
+// so it can't end up in KV.
+async function cacheKeyFor(service, params) {
+  const canonical = JSON.stringify([service, Object.entries(params)]);
   const digest = await crypto.subtle.digest(
     "SHA-256",
     new TextEncoder().encode(canonical)
@@ -101,12 +99,8 @@ export async function cacheKeyFor(service, params) {
 // Reads a cached body, or null. A missing binding or a KV error is a miss:
 // the provider can still answer.
 async function readCache(env, cacheKey) {
-  const kv = env[CACHE_BINDING];
-  if (!kv) {
-    return null;
-  }
   try {
-    return await kv.get(cacheKey);
+    return await env[CACHE_BINDING].get(cacheKey);
   } catch (err) {
     console.error(`Gateway cache read failed: ${err.message}`);
     return null;
@@ -114,20 +108,16 @@ async function readCache(env, cacheKey) {
 }
 
 // Stores a body in the background, after the response has gone. A failed
-// write is logged and otherwise ignored.
+// write (or a missing binding) is logged and otherwise ignored.
 function writeCache(env, ctx, cacheKey, body, seconds) {
-  const kv = env[CACHE_BINDING];
-  if (!kv) {
-    return;
-  }
   const write = (async () => {
     try {
-      await kv.put(cacheKey, body, { expirationTtl: seconds });
+      await env[CACHE_BINDING].put(cacheKey, body, { expirationTtl: seconds });
     } catch (err) {
       console.error(`Gateway cache write failed: ${err.message}`);
     }
   })();
-  ctx?.waitUntil?.(write);
+  ctx.waitUntil(write);
 }
 
 // The provider request a module gets unless it brings its own: a GET to its
@@ -149,20 +139,17 @@ function defaultBuildRequest(module, params, key) {
   return { url: url.toString(), method: "GET", headers };
 }
 
-// The wait a busy provider asks for, from the standard Retry-After header in
-// seconds, or null when it doesn't say.
-function defaultRetryAfter(response) {
-  const seconds = Number.parseInt(response.headers.get("retry-after") ?? "", 10);
-  return Number.isFinite(seconds) ? seconds : null;
-}
-
-// Keeps a reported wait sensible: a whole number of seconds from 1 to the
-// maximum, or the default when the provider didn't give one.
-function clampRetryAfter(seconds) {
-  if (seconds === null || !Number.isFinite(seconds)) {
-    return DEFAULT_RETRY_AFTER_SECONDS;
+// The wait in seconds to report after a provider's 429: from the module's own
+// header if it has one, then the standard Retry-After, then the default; kept
+// between 1 and the maximum.
+function retryAfterSeconds(module, response) {
+  for (const header of [module.retryAfterHeader, "retry-after"].filter(Boolean)) {
+    const seconds = Number.parseInt(response.headers.get(header), 10);
+    if (Number.isFinite(seconds)) {
+      return Math.min(Math.max(seconds, 1), MAX_RETRY_AFTER_SECONDS);
+    }
   }
-  return Math.min(Math.max(Math.ceil(seconds), 1), MAX_RETRY_AFTER_SECONDS);
+  return DEFAULT_RETRY_AFTER_SECONDS;
 }
 
 // Handles /v1/gateway/{service}{extraPath}. `gatewayPath` is the part of the
@@ -199,10 +186,7 @@ export async function handleGateway(
     return errorResponse(405, "badRequest");
   }
 
-  // 2. Limits: the per-IP rule is a Cloudflare rate-limiting rule on the
-  //    route, which runs before the worker.
-
-  // 3. The module turns the request into the provider's parameters.
+  // 2. The module turns the request into the provider's parameters.
   const normalized = module.normalize(
     match[2],
     new URL(request.url).searchParams
@@ -214,7 +198,7 @@ export async function handleGateway(
   }
   const params = normalized.params;
 
-  // 4. The cache.
+  // 3. The cache.
   const caching = module.cacheSeconds > 0;
   const cacheKey = caching ? await cacheKeyFor(service, params) : null;
   if (caching) {
@@ -226,7 +210,7 @@ export async function handleGateway(
   }
   const cache = caching ? "miss" : "none";
 
-  // 5. The provider request, built from scratch.
+  // 4. The provider request, built from scratch.
   const key = env[module.secretName];
   if (!key) {
     logRequest(service, cache, 502, `${module.secretName} is not set`);
@@ -244,7 +228,11 @@ export async function handleGateway(
     return errorResponse(502, "unavailable");
   }
 
+  // 5. The response. Only a 200's body is read; an error's is released.
+  //    A runtime error's message can quote the request URL, which may hold
+  //    the key, so the key is replaced before the message is logged.
   let upstream;
+  let body;
   try {
     upstream = await fetch(upstreamUrl.toString(), {
       method: built.method ?? "GET",
@@ -252,30 +240,24 @@ export async function handleGateway(
       body: built.body,
       redirect: "manual",
     });
+    if (upstream.status === 200) {
+      body = await upstream.text();
+    } else {
+      await upstream.body?.cancel();
+    }
   } catch (err) {
-    logRequest(service, cache, 502, `fetch failed: ${err.message}`);
+    const message = String(err?.message)
+      .replaceAll(key, "[key]")
+      .replaceAll(encodeURIComponent(key), "[key]");
+    logRequest(service, cache, 502, `upstream request failed: ${err?.name}: ${message}`);
     return errorResponse(502, "unavailable");
   }
-
-  // 6. The response. An error's body is never read, so it is released.
   if (upstream.status === 429) {
-    await upstream.body?.cancel();
-    const wait = clampRetryAfter(
-      module.retryAfter?.(upstream) ?? defaultRetryAfter(upstream)
-    );
     logRequest(service, cache, 429);
-    return errorResponse(429, "busy", wait);
+    return errorResponse(429, "busy", retryAfterSeconds(module, upstream));
   }
   if (upstream.status !== 200) {
-    await upstream.body?.cancel();
     logRequest(service, cache, 502, `upstream ${upstream.status}`);
-    return errorResponse(502, "unavailable");
-  }
-  let body;
-  try {
-    body = await upstream.text();
-  } catch (err) {
-    logRequest(service, cache, 502, `reading the response failed: ${err.message}`);
     return errorResponse(502, "unavailable");
   }
   if (body.includes(key)) {
