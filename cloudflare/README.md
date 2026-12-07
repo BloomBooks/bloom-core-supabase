@@ -42,6 +42,13 @@ npx wrangler versions deploy --env staging
 `wrangler.toml` holds the routes, variables, KV bindings and the Workers logs setting. Secrets are
 set separately with `npx wrangler secret put <NAME>` (plus `--env staging`).
 
+> ⚠️ **Production:** `SUPABASE_FUNCTIONS` in `worker.js` lists every migrated function, which is
+> right for staging. Production routes only its own, shorter list (see
+> [Current state](#current-state--deployed-2026-07-10-)). Wrangler deploys `worker.js` as it is, so
+> before a production deploy, cut the list in your working copy down to production's (today
+> `fs` and `social`), deploy, and don't commit that edit. Otherwise every function in the list,
+> such as `subscriptionInfo`, moves from Azure to Supabase in production at once.
+
 ## The gateway: `/v1/gateway/{service}`
 
 Desktop calls `https://api.bloomlibrary.org/v1/gateway/{service}?...` instead of the provider, and

@@ -271,7 +271,13 @@ export async function handleGateway(
     logRequest(service, cache, 502, `upstream ${upstream.status}`);
     return errorResponse(502, "unavailable");
   }
-  const body = await upstream.text();
+  let body;
+  try {
+    body = await upstream.text();
+  } catch (err) {
+    logRequest(service, cache, 502, `reading the response failed: ${err.message}`);
+    return errorResponse(502, "unavailable");
+  }
   if (body.includes(key)) {
     logRequest(service, cache, 502, "upstream response contains the key");
     return errorResponse(502, "unavailable");

@@ -1231,9 +1231,21 @@ Deno.test({
       (): Response => {
         throw new Error("network down");
       },
+      // A 200 whose connection breaks partway through the body.
+      () =>
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              controller.enqueue(new TextEncoder().encode('{"hits":['));
+              controller.error(new Error("connection reset"));
+            },
+          }),
+          { status: 200 }
+        ),
     ]) {
       await withGateway(upstream, async (run) => {
         const response = await run.get("/v1/gateway/pixabay?q=cat");
+        assertEquals(run.kv.puts.length, 0);
         assertEquals(response.status, 502);
         assertEquals(await response.json(), { code: "unavailable" });
         assertEquals(response.headers.get("x-provider"), null);
