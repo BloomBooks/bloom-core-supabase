@@ -22,12 +22,21 @@ so the key never ships in Bloom Desktop — see [The gateway](#the-gateway-v1gat
 ## Deploying: wrangler only
 
 The worker is several files (`worker.js` imports `gateway/*.js`), so **deploy it with Wrangler**,
-which bundles them; pasting `worker.js` into the dashboard editor no longer works. From this
+which bundles them; pasting `worker.js` into the dashboard editor doesn't work. From this
 folder:
 
 ```bash
 npx wrangler deploy --env staging   # bloom-api-router-staging
 npx wrangler deploy --env=""        # bloom-api-router (production)
+```
+
+`wrangler deploy` also reads and sets the worker's routes, which needs a Cloudflare role that may
+edit them. With a role that can't, upload a version and then deploy it; the routes stay as they
+are:
+
+```bash
+npx wrangler versions upload --env staging
+npx wrangler versions deploy --env staging
 ```
 
 `wrangler.toml` holds the routes, variables, KV bindings and the Workers logs setting. Secrets are
@@ -74,7 +83,7 @@ The pipeline:
   **`PIXABAY_KEY`**.
 - 200s are cached in KV for **24 hours** (`PIXABAY_CACHE_SECONDS`), as Pixabay requires.
 - A Pixabay 429 becomes `{ "code": "busy", "retryAfterSeconds": N }`, N from Pixabay's
-  `X-RateLimit-Reset`.
+  `X-RateLimit-Reset`, or from `Retry-After` when that is all Pixabay sends.
 
 **Setting it up** (once per worker; staging first):
 
@@ -304,7 +313,7 @@ auth headers get dropped on cross-origin redirects.
 ## How they were deployed (reference)
 
 Completed 2026-07-10; kept for reference (e.g. re-creating a worker from scratch). The worker was
-a single file then; the code-pasting steps below no longer work, so put its code in with
+a single file then; the code-pasting steps below don't work for today's worker, so put its code in with
 `npx wrangler deploy` instead (see [Deploying](#deploying-wrangler-only)). The same
 script is deployed twice. **Stage 1** replaced the staging redirect rule on
 `staging-api.bloomlibrary.org` with the worker, pointed at our *staging* Supabase project, where

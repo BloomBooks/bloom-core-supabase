@@ -9,7 +9,7 @@
 
 // How long a successful search stays in the gateway cache. Pixabay requires
 // 24-hour caching.
-export const PIXABAY_CACHE_SECONDS = 24 * 60 * 60;
+const PIXABAY_CACHE_SECONDS = 24 * 60 * 60;
 
 // The languages Pixabay can search in (the `lang` parameter in its API docs).
 // Anything else is searched in English, Pixabay's default.
@@ -79,17 +79,15 @@ function normalize(extraPath, query) {
   };
 }
 
-// The number of seconds Pixabay says to wait after a 429, or null when it
-// doesn't say. Its API's own limiter sends X-RateLimit-Reset; the rate limiting
-// in front of pixabay.com answers instead with a plain Retry-After.
+// The number of seconds Pixabay's API says to wait after a 429, from its
+// X-RateLimit-Reset header. The rate limiting in front of pixabay.com sends
+// only a plain Retry-After, which the pipeline reads when this returns null.
 function retryAfter(response) {
-  for (const name of ["x-ratelimit-reset", "retry-after"]) {
-    const seconds = Number.parseInt(response.headers.get(name) ?? "", 10);
-    if (Number.isFinite(seconds)) {
-      return seconds;
-    }
-  }
-  return null;
+  const seconds = Number.parseInt(
+    response.headers.get("x-ratelimit-reset") ?? "",
+    10
+  );
+  return Number.isFinite(seconds) ? seconds : null;
 }
 
 export default {

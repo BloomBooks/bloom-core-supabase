@@ -15,7 +15,8 @@
  *                 turns the caller's request into the provider's parameters:
  *                 returns { params } or { error, notFound? }
  *   buildRequest(module, params, key)   optional; see defaultBuildRequest
- *   retryAfter(response)                optional; see defaultRetryAfter
+ *   retryAfter(response)                optional; the wait in seconds, or
+ *                                       null to fall back on defaultRetryAfter
  *
  * A module only returns data and never calls the provider itself, so the
  * pipeline's rules hold for every service: no caller headers forwarded,
@@ -45,7 +46,7 @@ const MAX_RETRY_AFTER_SECONDS = 3600;
 const CORS_HEADERS = { "Access-Control-Allow-Origin": "*" };
 
 // How the gateway names itself to providers.
-const GATEWAY_USER_AGENT = "Bloom/1.0 (+https://bloomlibrary.org)";
+export const GATEWAY_USER_AGENT = "Bloom/1.0 (+https://bloomlibrary.org)";
 
 // A response carrying `body` (a JSON string) with the gateway's headers.
 function jsonResponse(body, status, extraHeaders) {
@@ -60,14 +61,16 @@ function jsonResponse(body, status, extraHeaders) {
 }
 
 // An error in the gateway's own format, { code, retryAfterSeconds? }.
+// JSON.stringify leaves retryAfterSeconds out when it is undefined.
 function errorResponse(status, code, retryAfterSeconds) {
-  const body = retryAfterSeconds === undefined
-    ? { code }
-    : { code, retryAfterSeconds };
   const headers = retryAfterSeconds === undefined
     ? undefined
     : { "Retry-After": String(retryAfterSeconds) };
-  return jsonResponse(JSON.stringify(body), status, headers);
+  return jsonResponse(
+    JSON.stringify({ code, retryAfterSeconds }),
+    status,
+    headers
+  );
 }
 
 // One log line per request: the service, whether the cache answered
@@ -254,15 +257,17 @@ export async function handleGateway(
     return errorResponse(502, "unavailable");
   }
 
-  // 6. The response.
+  // 6. The response. An error's body is never read, so it is released.
   if (upstream.status === 429) {
+    await upstream.body?.cancel();
     const wait = clampRetryAfter(
-      (module.retryAfter ?? defaultRetryAfter)(upstream)
+      module.retryAfter?.(upstream) ?? defaultRetryAfter(upstream)
     );
     logRequest(service, cache, 429);
     return errorResponse(429, "busy", wait);
   }
   if (upstream.status !== 200) {
+    await upstream.body?.cancel();
     logRequest(service, cache, 502, `upstream ${upstream.status}`);
     return errorResponse(502, "unavailable");
   }

@@ -6,7 +6,12 @@ import { assert, assertEquals } from "@std/assert";
 // @ts-ignore: untyped JS module
 import worker from "../../../cloudflare/worker.js";
 // @ts-ignore: untyped JS module
-import { cacheKeyFor, handleGateway, SERVICES } from "../../../cloudflare/gateway/index.js";
+import {
+  cacheKeyFor,
+  GATEWAY_USER_AGENT,
+  handleGateway,
+  SERVICES,
+} from "../../../cloudflare/gateway/index.js";
 
 const kSupabaseHost = "project.supabase.co";
 const kWorkerSecret = "test-worker-secret";
@@ -1116,7 +1121,7 @@ Deno.test({
 });
 
 Deno.test({
-  name: "gateway pixabay - a 429 is busy, with the wait from X-RateLimit-Reset",
+  name: "gateway pixabay - a 429 is busy, with the wait Pixabay gives",
   fn: async () => {
     const busy = (headers: Record<string, string>) => () =>
       new Response("[ERROR 429] Too many requests", { status: 429, headers });
@@ -1283,7 +1288,7 @@ Deno.test({
         // The gateway names itself, never passing on the caller's User-Agent.
         assertEquals(
           sent.get("user-agent"),
-          "Bloom/1.0 (+https://bloomlibrary.org)",
+          GATEWAY_USER_AGENT,
           `${name} did not send the gateway's User-Agent`
         );
         // The key is sent, but never cached or returned.

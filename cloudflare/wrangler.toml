@@ -2,8 +2,9 @@
 # Two deployments of the same script:
 #   Staging:    npx wrangler deploy --env staging
 #   Production: npx wrangler deploy --env=""
+# (or `versions upload` then `versions deploy`; see README.md)
 # Deploy with wrangler only: worker.js imports gateway/*.js, which wrangler
-# bundles; pasting worker.js into the dashboard editor no longer works.
+# bundles; pasting worker.js into the dashboard editor doesn't work.
 
 name = "bloom-api-router"
 main = "worker.js"
