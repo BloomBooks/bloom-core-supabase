@@ -7,10 +7,9 @@
  * long-lived contract.
  */
 
-// How long a successful search stays in the gateway cache. Pixabay asks for
-// 24 hours, but the webformatURL links in a result stop working after 24
-// hours, so an entry must expire well before they do.
-export const PIXABAY_CACHE_SECONDS = 12 * 60 * 60;
+// How long a successful search stays in the gateway cache. Pixabay requires
+// 24-hour caching.
+export const PIXABAY_CACHE_SECONDS = 24 * 60 * 60;
 
 // The languages Pixabay can search in (the `lang` parameter in its API docs).
 // Anything else is searched in English, Pixabay's default.

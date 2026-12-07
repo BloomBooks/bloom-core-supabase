@@ -72,8 +72,7 @@ The pipeline:
   `per_page=20`.
 - Upstream `https://pixabay.com/api/`, key in the `key` query parameter from the worker secret
   **`PIXABAY_KEY`**.
-- 200s are cached in KV for **12 hours** (`PIXABAY_CACHE_SECONDS`): Pixabay's `webformatURL` links
-  stop working after 24 hours.
+- 200s are cached in KV for **24 hours** (`PIXABAY_CACHE_SECONDS`), as Pixabay requires.
 - A Pixabay 429 becomes `{ "code": "busy", "retryAfterSeconds": N }`, N from Pixabay's
   `X-RateLimit-Reset`.
 

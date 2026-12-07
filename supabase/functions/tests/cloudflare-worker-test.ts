@@ -1019,13 +1019,13 @@ Deno.test({
 });
 
 Deno.test({
-  name: "gateway pixabay - a 200 is cached for 12 hours and a repeat search comes from KV",
+  name: "gateway pixabay - a 200 is cached for 24 hours and a repeat search comes from KV",
   fn: async () => {
     await withGateway(pixabayOk, async (run) => {
       await run.get("/v1/gateway/pixabay?q=Cat&page=1");
       assertEquals(run.kv.puts.length, 1);
       assertEquals(run.kv.puts[0].value, kPixabayBody);
-      assertEquals(run.kv.puts[0].options, { expirationTtl: 12 * 60 * 60 });
+      assertEquals(run.kv.puts[0].options, { expirationTtl: 24 * 60 * 60 });
 
       // The same search, spelled differently, is a hit.
       const repeat = await run.get("/v1/gateway/pixabay?page=1&q=%20cat%20&lang=en");
