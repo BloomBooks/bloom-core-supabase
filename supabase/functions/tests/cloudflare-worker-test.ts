@@ -15,7 +15,10 @@ import {
 
 const kSupabaseHost = "project.supabase.co";
 const kWorkerSecret = "test-worker-secret";
+// Staging's list of functions routed to Supabase.
+const kStagingFunctions = "fs,social,subscriptionInfo";
 const env: Record<string, string> = {
+  SUPABASE_FUNCTIONS: kStagingFunctions,
   SUPABASE_FUNCTIONS_HOST: kSupabaseHost,
   BLOOM_WORKER_SECRET: kWorkerSecret,
 };
@@ -513,6 +516,55 @@ Deno.test({
   },
 });
 
+Deno.test({
+  name: "worker - each environment's SUPABASE_FUNCTIONS decides what goes to Supabase",
+  fn: async () => {
+    // Where each request went: the Supabase host, or the Azure origin.
+    const destinations = async (
+      workerEnv: Record<string, string>,
+      paths: string[]
+    ) => {
+      const hosts: string[] = [];
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = ((input: string | URL | Request) => {
+        hosts.push(new URL(input instanceof Request ? input.url : input).hostname);
+        return Promise.resolve(new Response("{}"));
+      }) as typeof fetch;
+      try {
+        for (const path of paths) {
+          await get(path, undefined, workerEnv);
+        }
+      } finally {
+        globalThis.fetch = originalFetch;
+      }
+      return hosts;
+    };
+    const azure = { ORIGIN_HOST: "azure.example.net" };
+    const paths = ["/v1/social?bookId=x", "/v1/subscriptionInfo/x"];
+
+    // Production's list keeps subscriptionInfo on Azure; spaces are ignored.
+    assertEquals(
+      await destinations(
+        { ...env, ...azure, SUPABASE_FUNCTIONS: " fs , social " },
+        paths
+      ),
+      [kSupabaseHost, "azure.example.net"]
+    );
+    // Staging's list sends both to Supabase.
+    assertEquals(await destinations({ ...env, ...azure }, paths), [
+      kSupabaseHost,
+      kSupabaseHost,
+    ]);
+    // Without the variable, nothing goes to Supabase.
+    const withoutList: Record<string, string> = { ...env, ...azure };
+    delete withoutList.SUPABASE_FUNCTIONS;
+    assertEquals(await destinations(withoutList, paths), [
+      "azure.example.net",
+      "azure.example.net",
+    ]);
+  },
+});
+
 // ---------------------------------------------------------------------------
 // Worker secret: the worker proves itself to fs; clients can't supply it and
 // it never reaches S3
@@ -554,7 +606,10 @@ Deno.test({
         const response = await get(
           "/v1/fs/upload/validBookId/test.pdf",
           { headers: { "x-bloom-worker-secret": "client-guess" } },
-          { SUPABASE_FUNCTIONS_HOST: kSupabaseHost }
+          {
+            SUPABASE_FUNCTIONS: kStagingFunctions,
+            SUPABASE_FUNCTIONS_HOST: kSupabaseHost,
+          }
         );
         assertEquals(response.status, 401, "fs's 401 passes through");
         assertEquals(c.fnRequest!.headers.get("x-bloom-worker-secret"), null);

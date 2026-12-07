@@ -88,9 +88,10 @@ the redirect with a true proxy before migrating anything beyond `fs`.**
 The rest of the routing is documented in Appendix A.
 
 This routing layer is the cutover/rollback lever for the whole migration: each function migrates
-by adding one entry to the worker's `SUPABASE_FUNCTIONS` list, and rolls back by removing it.
-It is version-controlled in [`cloudflare/worker.js`](cloudflare/worker.js) (deployed by the ops
-team); keep Appendix A current as routes change.
+by adding one entry to a worker's `SUPABASE_FUNCTIONS` list, and rolls back by removing it.
+Each environment's list is version-controlled in [`cloudflare/wrangler.toml`](cloudflare/wrangler.toml)
+and the routing in [`cloudflare/worker.js`](cloudflare/worker.js); keep Appendix A current as
+routes change.
 
 ### §2a. Why the current redirect approach must change before Phase 1+
 
@@ -543,11 +544,9 @@ operational, in this order:
    upload (upload-start → S3 sync → upload-finish → status polling); `stats` against the
    analytics DB (confirms the firewall accepts Supabase egress); safe-mode `bookCleanup` runs
    compared against what the Azure timer deletes.
-4. **Ops deploys the production worker** (Stage 2). ⚠️ The checked-in `cloudflare/worker.js`
-   lists **all** migrated functions, so deploying it verbatim cuts everything over at once.
-   For production, start `SUPABASE_FUNCTIONS` with just `"fs"` and extend it one function at a
-   time as each passes staging verification; each extension is an instant-rollback one-line
-   change. `social` needs no special ordering (see Phase 1), but it also needs a route on its
+4. **Ops deploys the production worker** (Stage 2). Production's `SUPABASE_FUNCTIONS` in
+   `cloudflare/wrangler.toml` starts with just `fs` and is extended one function at a time as
+   each passes staging verification; each extension is an instant-rollback one-line change. `social` needs no special ordering (see Phase 1), but it also needs a route on its
    own host ("Moving `social`" in `cloudflare/README.md`).
 5. **Timers**: uncomment the bookCleanup workflow schedule only after step 3's safe-mode
    comparison and after disabling the Azure timer (never both live). Disable the Azure

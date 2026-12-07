@@ -42,13 +42,6 @@ npx wrangler versions deploy --env staging
 `wrangler.toml` holds the routes, variables, KV bindings and the Workers logs setting. Secrets are
 set separately with `npx wrangler secret put <NAME>` (plus `--env staging`).
 
-> ⚠️ **Production:** `SUPABASE_FUNCTIONS` in `worker.js` lists every migrated function, which is
-> right for staging. Production routes only its own, shorter list (see
-> [Current state](#current-state--deployed-2026-07-10-)). Wrangler deploys `worker.js` as it is, so
-> before a production deploy, cut the list in your working copy down to production's (today
-> `fs` and `social`), deploy, and don't commit that edit. Otherwise every function in the list,
-> such as `subscriptionInfo`, moves from Azure to Supabase in production at once.
-
 ## The gateway: `/v1/gateway/{service}`
 
 Desktop calls `https://api.bloomlibrary.org/v1/gateway/{service}?...` instead of the provider, and
@@ -301,8 +294,8 @@ Both workers are live:
 | `bloom-api-router-staging` | `staging-api.bloomlibrary.org/v1/*` | `mwatyhkxsprxgnkcbalq.supabase.co` (staging project) | `bloom-functions.azurewebsites.net` |
 | `bloom-api-router` | `api.bloomlibrary.org/v1/*`, `social.bloomlibrary.org/v1/social*` | `sekpsuviwfhzzznzrdgx.supabase.co` (production project) | (not set — falls through to the zone's origin) |
 
-Production routes **`fs` and `social`** to Supabase (its own hand-edited `SUPABASE_FUNCTIONS`
-list); staging routes every function in this repo's list. All other `/v1/*` traffic still goes
+Each worker routes the functions in its own `SUPABASE_FUNCTIONS` variable in `wrangler.toml` to
+Supabase: production **`fs` and `social`**, staging every function migrated so far. All other `/v1/*` traffic still goes
 to the Azure Functions app. Each function we migrate is a one-line addition — see
 [Ongoing changes](#ongoing-changes-adding-a-function) below.
 
@@ -369,11 +362,9 @@ curl -sD - -o /dev/null "https://staging-api.bloomlibrary.org/v1/subscriptionInf
 
 ### Stage 2 — production worker (after staging is confirmed)
 
-> ⚠️ `worker.js` in this folder lists **every** migrated function in
-> `SUPABASE_FUNCTIONS`, which is right for staging but would cut all production
-> traffic over at once. For the production worker, edit that list down to just
-> `"fs"` before deploying; we will then ask for one-line extensions as each
-> function passes staging verification (each is an instant rollback if needed).
+> Production's `SUPABASE_FUNCTIONS` (in `wrangler.toml`) lists only the functions moved so
+> far, starting with `fs`; it grows one function at a time as each passes staging
+> verification (each is an instant rollback if needed).
 
 1. **Create the worker**: same steps as Stage 1, same script, named `bloom-api-router`.
 2. **Variable**: `SUPABASE_FUNCTIONS_HOST` = `sekpsuviwfhzzznzrdgx.supabase.co`
@@ -411,8 +402,8 @@ Also load https://bloomlibrary.org and confirm book thumbnails render (they come
 
 ## Ongoing changes: adding a function
 
-Each migration phase is a one-line change to the `SUPABASE_FUNCTIONS` list in
-`worker.js` plus a redeploy — staging worker first, production after we verify.
+Each migration phase adds the function's name to a worker's `SUPABASE_FUNCTIONS` variable in
+`wrangler.toml` and redeploys it: staging's first, production's after we verify.
 
 A developer's Wrangler login can deploy without the dashboard. Run Wrangler from a scratch
 folder holding a copy of `worker.js`, `gateway/` and a minimal `wrangler.toml` (the worker's
@@ -430,7 +421,7 @@ Done 2026-12-02. Kept for reference and rollback.
 
 `social` is served on two hosts, so it needs a route as well as the list entry:
 
-1. Add `"social"` to `SUPABASE_FUNCTIONS` in the production worker's code.
+1. Add `social` to production's `SUPABASE_FUNCTIONS`.
 2. Add the route `social.bloomlibrary.org/v1/social*` (as in `wrangler.toml`). Only `social`
    moves on that host; its other paths keep going to Azure.
 
