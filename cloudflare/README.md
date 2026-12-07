@@ -292,10 +292,11 @@ Both workers are live:
 | Worker | Route | `SUPABASE_FUNCTIONS_HOST` | `ORIGIN_HOST` |
 | --- | --- | --- | --- |
 | `bloom-api-router-staging` | `staging-api.bloomlibrary.org/v1/*` | `mwatyhkxsprxgnkcbalq.supabase.co` (staging project) | `bloom-functions.azurewebsites.net` |
-| `bloom-api-router` | `api.bloomlibrary.org/v1/*` | `sekpsuviwfhzzznzrdgx.supabase.co` (production project) | (not set — falls through to the zone's origin) |
+| `bloom-api-router` | `api.bloomlibrary.org/v1/*`, `social.bloomlibrary.org/v1/social*` | `sekpsuviwfhzzznzrdgx.supabase.co` (production project) | (not set — falls through to the zone's origin) |
 
-Both currently route **only `fs`** to Supabase; all other `/v1/*` traffic still goes to the
-Azure Functions app. Each function we migrate is a one-line addition — see
+Production routes **`fs` and `social`** to Supabase (its own hand-edited `SUPABASE_FUNCTIONS`
+list); staging routes every function in this repo's list. All other `/v1/*` traffic still goes
+to the Azure Functions app. Each function we migrate is a one-line addition — see
 [Ongoing changes](#ongoing-changes-adding-a-function) below.
 
 The workers replaced two 302 **Redirect Rules** (`supabase edge functions` and
@@ -388,9 +389,6 @@ curl -sD - -o /dev/null -H "Range: bytes=0-1023" "https://api.bloomlibrary.org/v
 
 # Azure passthrough unchanged: expect a 404 with a "Request-Context: appId=..." header
 curl -sD - -o /dev/null "https://api.bloomlibrary.org/v1/subscriptionInfo/not-a-real-code"
-
-# social now proxies to Supabase (migrated in this repo): expect HTTP 200 with HTML
-curl -sD - -o /dev/null "https://api.bloomlibrary.org/v1/social?link=https://bloomlibrary.org/test&title=t"
 ```
 
 Also load https://bloomlibrary.org and confirm book thumbnails render (they come through
@@ -407,8 +405,39 @@ Also load https://bloomlibrary.org and confirm book thumbnails render (they come
 ## Ongoing changes: adding a function
 
 Each migration phase is a one-line change to the `SUPABASE_FUNCTIONS` list in
-`worker.js` plus a redeploy — staging worker first, production after we verify. Phase 1 will
-also add the route `social.bloomlibrary.org/v1/*` (that hostname currently routes to Azure). If
-it's possible to give the dev team deploy rights scoped to just these two workers (or a CI API
-token with `Workers Scripts: Edit` on this zone), that would remove the need to involve you for
-each phase.
+`worker.js` plus a redeploy — staging worker first, production after we verify.
+
+A developer's Wrangler login can deploy without the dashboard. Run Wrangler from a scratch
+folder holding a copy of `worker.js`, `gateway/` and a minimal `wrangler.toml` (the worker's
+`name`, `main`, `compatibility_date`, `[vars]`, the `GATEWAY_CACHE` KV binding and
+`[observability]`, no routes). Then `wrangler versions upload` and
+`wrangler versions deploy <id>@100%`; secrets carry over. Before deploying, note the live
+version (`wrangler deployments status`) for rollback, and check that staging isn't running
+another branch's work. The dashboard's "Add route" button may be disabled for a developer; the
+Cloudflare API (`POST /zones/<zone>/workers/routes`) with the same login adds one route without
+touching the others. Avoid `wrangler triggers deploy`, which rewrites all of a worker's routes.
+
+### Moving `social`
+
+Done 2026-12-02. Kept for reference and rollback.
+
+`social` is served on two hosts, so it needs a route as well as the list entry:
+
+1. Add `"social"` to `SUPABASE_FUNCTIONS` in the production worker's code.
+2. Add the route `social.bloomlibrary.org/v1/social*` (as in `wrangler.toml`). Only `social`
+   moves on that host; its other paths keep going to Azure.
+
+Check both hosts. Each should answer 200 with `x-served-by: supabase-edge-runtime`,
+`Content-Type: text/html; charset=utf-8` and a CSP containing `script-src 'unsafe-inline'`,
+and the page should name its own host in `og:url` and send the visitor to the link:
+
+```bash
+for host in api social; do
+  curl -s -D - "https://$host.bloomlibrary.org/v1/social?link=https://bloomlibrary.org/book/test&title=t" \
+    | grep -iE '^HTTP|x-served-by|content-type|content-security-policy|og:url|content="https|window.location'
+done
+```
+
+Then open one of those URLs in a browser: it should land on the book page.
+
+Rollback: remove `"social"` from the list and the `social.bloomlibrary.org` route.

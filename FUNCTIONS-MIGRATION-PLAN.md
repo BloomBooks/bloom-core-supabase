@@ -4,9 +4,9 @@ This document is the plan for migrating the Bloom Library API from
 [bloom-azure-functions](https://github.com/BloomBooks/bloom-azure-functions) (Azure Functions,
 Node/TypeScript) to this repo (Supabase Edge Functions, Deno/TypeScript).
 
-Status as of July 2026: **`fs` is migrated** (this repo's first function) and serving production
-traffic through the proxying Cloudflare Worker (Phase 0.5, deployed 2026-07-10). Everything
-else still runs on Azure. Since October 2026 the `fs` function only redirects to S3 and the
+Status as of December 2026: **`fs` and `social` are migrated** and serve production traffic
+through the proxying Cloudflare Worker (Phase 0.5, deployed 2026-07-10; `social` moved
+2026-12-02). Everything else still runs on Azure. Since October 2026 the `fs` function only redirects to S3 and the
 worker carries the file bytes, to stay within the Supabase egress quota (see Phase 0).
 
 ---
@@ -76,7 +76,8 @@ All clients call `https://api.bloomlibrary.org/v1/<function>`. Known consumers:
   at `bloom-functions.azurewebsites.net` (proxied through Cloudflare). Verified live —
   e.g. `/v1/subscriptionInfo/*` returns the Azure response directly (Azure's `Request-Context`
   App Insights header present, no redirect).
-- `social.bloomlibrary.org` also routes to the Azure `social` function.
+- `social.bloomlibrary.org/v1/social*` goes through the same worker (since 2026-12-02; see
+  "Moving `social`" in `cloudflare/README.md`). That host's other paths still go to Azure.
 
 **Why forwarding works for `fs` but not for most other functions:** `fs` is public, GET-only,
 and called with no custom headers — a CORS "simple request" that never triggers a preflight, and
@@ -84,8 +85,7 @@ every client (browser, curl, `<img>` tags) follows GET redirects transparently. 
 functions break one or more of those assumptions; see §2a below. **The plan assumes we replace
 the redirect with a true proxy before migrating anything beyond `fs`.**
 
-**Still to be looked up and documented here:** how `social.bloomlibrary.org` is routed
-(needed for Phase 1); everything else is now documented in Appendix A.
+The rest of the routing is documented in Appendix A.
 
 This routing layer is the cutover/rollback lever for the whole migration: each function migrates
 by adding one entry to the worker's `SUPABASE_FUNCTIONS` list, and rolls back by removing it.
@@ -121,11 +121,12 @@ version-control with Wrangler. Migrating `fs` from the 302 rule into that Worker
 step, and becomes **Phase 0.5** — a prerequisite for every later phase.
 
 **The worker is deployed (2026-07-10)**: `bloom-api-router-staging` and `bloom-api-router`
-are live on `staging-api.bloomlibrary.org/v1/*` and `api.bloomlibrary.org/v1/*`, currently
-routing only `fs` to Supabase. Code, Wrangler config, current state, and
-verification/rollback instructions are in [`cloudflare/`](cloudflare/README.md). (The dev
-team has only domain-level Cloudflare permissions, so the ops team deploys changes; each
-later phase is a one-line change to the worker's routing list, staging worker first.)
+are live on `staging-api.bloomlibrary.org/v1/*` and `api.bloomlibrary.org/v1/*` (production
+also on `social.bloomlibrary.org/v1/social*`), routing the functions in their
+`SUPABASE_FUNCTIONS` lists to Supabase. Code, Wrangler config, current state, and
+verification/rollback instructions are in [`cloudflare/`](cloudflare/README.md). (A developer's
+Wrangler login can deploy both workers; each later phase is a one-line change to the worker's
+routing list, staging worker first.)
 
 ---
 
@@ -168,7 +169,7 @@ behavior there (headers, range requests, caching, Azure fall-through); then repl
 production rule on `api.bloomlibrary.org`. Every subsequent phase is then "add a path to the
 Worker's routing table," rolled out staging-first the same way.
 
-Status: **✅ deployed by ops 2026-07-10** — both workers live, routing only `fs` for now; both
+Status: **✅ deployed by ops 2026-07-10** — both workers live, at first routing only `fs`; both
 redirect rules disabled (kept for rollback). Verified staging and production: 200 PNG through
 the proxy with no 302, 206 on Range requests, and Azure fall-through intact
 (`Request-Context` header present). See [`cloudflare/`](cloudflare/README.md) for current
@@ -180,7 +181,8 @@ state, verification curls, and the per-function extension process.
 - Watch-outs: preserve exact OpenGraph output (test with Facebook's sharing debugger);
   `social.bloomlibrary.org` needs its own Cloudflare rule in addition to
   `api.bloomlibrary.org/v1/social`.
-- Status: **implemented** (`supabase/functions/social/`) and merged to `develop`. Two changes
+- Status: **LIVE (2026-12-02)** on both `api.bloomlibrary.org/v1/social` and
+  `social.bloomlibrary.org/v1/social`; the Azure function stays deployed for rollback. Two changes
   from the Azure version: parameters are HTML-escaped (the Azure version interpolated them raw —
   an injection vector), and the public `og:url` is reconstructed from a custom header the worker
   sends (see the `og:url` finding below). No special cutover ordering is needed.
@@ -224,9 +226,15 @@ worker (which copies client headers) and when sent directly to the Supabase func
   `X-Forwarded-Host`.
 
 This supersedes the earlier idea of a DNS/custom-domain switch: **no Supabase custom domain is
-needed, and `social` need not be cut over last** — it works correctly through the worker like any
-other migrated function, on both `api.bloomlibrary.org` and `social.bloomlibrary.org` (each
-mirrors its own host, since the worker forwards whichever public URL the request arrived on).
+needed, and `social` need not be cut over last** — it works correctly through the worker on both
+`api.bloomlibrary.org` and `social.bloomlibrary.org` (each mirrors its own host, since the worker
+forwards whichever public URL the request arrived on).
+
+**HTML on `*.supabase.co`.** On its own domain, Supabase sends a function's HTML as `text/plain`
+with `nosniff`, under `Content-Security-Policy: default-src 'none'; sandbox`, so a browser would
+show `social`'s page as text and never run its redirect script. The worker re-serves `social`'s
+page as HTML under a policy that allows only its inline script (`asSocialPage` in
+`cloudflare/worker.js`).
 
 **End-to-end verified on staging (2026-07-17).** With the worker change deployed, a plain request
 through `staging-api.bloomlibrary.org/v1/social` (no client-set header) returned
@@ -539,9 +547,8 @@ operational, in this order:
    lists **all** migrated functions, so deploying it verbatim cuts everything over at once.
    For production, start `SUPABASE_FUNCTIONS` with just `"fs"` and extend it one function at a
    time as each passes staging verification; each extension is an instant-rollback one-line
-   change. Extend `social` **last of all** — its production cutover is deferred to the end-state
-   DNS switch described in §3 (Phase 1), when the `bloomlibrary.org` hosts point directly at
-   Supabase and the worker is retired.
+   change. `social` needs no special ordering (see Phase 1), but it also needs a route on its
+   own host ("Moving `social`" in `cloudflare/README.md`).
 5. **Timers**: uncomment the bookCleanup workflow schedule only after step 3's safe-mode
    comparison and after disabling the Azure timer (never both live). Disable the Azure
    contentfulToCrowdin timer once the GitHub cron has succeeded a few days in a row.
@@ -550,7 +557,7 @@ operational, in this order:
    Azure `dailyTimer` is disabled (see Phase 6 above). No `refresh_log` table was needed — the
    watchdog reads pg_cron's own run history through that function.
 7. **Provision production secrets** and repeat the per-function worker extension on
-   `api.bloomlibrary.org` (step 4's list and ordering — `social` last).
+   `api.bloomlibrary.org` (step 4's list).
 8. **Decommission** Azure per the checklist above.
 
 Note on tests: the suite includes live tests ported from Azure (Google Sheet lookups, prod-Parse
@@ -571,4 +578,5 @@ replaced the 302 Redirect Rules (Phase 0.5).
 | `staging-api.bloomlibrary.org/v1/*` | Worker `bloom-api-router-staging` — **proxy** | `fs` → `mwatyhkxsprxgnkcbalq.supabase.co` (staging Supabase); everything else → Azure via `ORIGIN_HOST` | same script as production |
 | *(disabled)* Redirect Rules `supabase edge functions` / `... - staging` | **302** on `/v1/fs/*` | prod / staging Supabase | disabled 2026-07-10; kept in the dashboard for instant rollback |
 | `api.bloomlibrary.org/*` (rest) | proxied DNS record | `bloom-functions.azurewebsites.net` (Azure Functions app) | Azure `Request-Context` header visible in responses; the Worker's fall-through relies on this record |
-| `social.bloomlibrary.org/*` | not yet inspected | Azure `social` function | needs updating in Phase 1 |
+| `social.bloomlibrary.org/v1/social*` | Worker route on `bloom-api-router` (since 2026-12-02) | prod Supabase `social` | the worker forwards the public URL so `og:url` keeps this host (see "Moving `social`" in `cloudflare/README.md`) |
+| `social.bloomlibrary.org/*` (rest) | proxied DNS record | Azure | |

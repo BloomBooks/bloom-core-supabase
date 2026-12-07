@@ -32,6 +32,8 @@
  * and this worker must therefore be deployed together (worker first; see
  * README.md). Files whose version fs reports are cached here (see handleFs).
  *
+ * social is special too: its page is re-served as HTML (see asSocialPage).
+ *
  * /v1/gateway/{service} is not proxied anywhere: the worker itself calls a
  * service we hold a key for (Pixabay so far), caching results in KV. See
  * gateway/index.js. The worker is several files, so deploy it with
@@ -69,6 +71,24 @@ async function proxy(url, request, headers, init) {
       headers: { "content-type": "text/plain" },
     });
   }
+}
+
+// Supabase serves a function's HTML as text/plain with nosniff, under a
+// sandboxing Content-Security-Policy that blocks all scripts, when the
+// function is reached at its *.supabase.co domain, as this worker reaches it.
+// social's page has to render and run its one inline script (which sends the
+// visitor on to the book), so its successful responses go out as HTML under a
+// policy that allows just that, and is fitted to that page. Its errors are
+// plain text.
+function asSocialPage(response) {
+  if (response.status !== 200) return response;
+  const headers = new Headers(response.headers);
+  headers.set("content-type", "text/html; charset=utf-8");
+  headers.set(
+    "content-security-policy",
+    "default-src 'none'; script-src 'unsafe-inline'"
+  );
+  return new Response(response.body, { status: response.status, headers });
 }
 
 // The only place fs may send us: path-style URLs into the four S3 buckets the
@@ -431,7 +451,8 @@ export default {
         url.search = fs.fnSearch;
         return handleFs(url, request, headers, fs);
       }
-      return proxy(url, request, headers);
+      const response = await proxy(url, request, headers);
+      return match[1] === "social" ? asSocialPage(response) : response;
     }
 
     // Not migrated: send to the Azure Functions app.

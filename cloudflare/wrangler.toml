@@ -12,8 +12,8 @@ compatibility_date = "2026-07-01"
 
 routes = [
   { pattern = "api.bloomlibrary.org/v1/*", zone_name = "bloomlibrary.org" },
-  # Phase 1 (social function) will add:
-  # { pattern = "social.bloomlibrary.org/v1/*", zone_name = "bloomlibrary.org" },
+  # Only social moves on this host; its other paths keep going to its origin.
+  { pattern = "social.bloomlibrary.org/v1/social*", zone_name = "bloomlibrary.org" },
 ]
 
 [vars]
