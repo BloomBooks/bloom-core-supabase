@@ -20,27 +20,23 @@ export function getIdAndAction(
   return [id, action];
 }
 
-// The fields to change in a book record so that the given user becomes its uploader, or
-// undefined when the user already is its uploader. Taking a book over moves write access from
-// the previous uploader to the new one. When the previous uploader is the same user, that move
-// would delete the user's own write entry from the ACL, and only a moderator could change the
-// book after that (BL-17098).
+// The fields to change in a book record so that the given user becomes its uploader: the
+// uploader pointer, and a copy of the book's ACL in which write access moves from the previous
+// uploader to the user. The previous uploader's entry is deleted before the user's is added,
+// because the user may already be the uploader; in the other order the user would lose their own
+// write entry, and only a moderator could change the book after that (BL-17098).
 export function changesToBecomeUploader(
   bookInfo: {
     uploader?: { objectId: string };
     ACL?: Record<string, unknown>;
   },
   userObjectId: string
-):
-  | {
-      uploader: { __type: "Pointer"; className: "_User"; objectId: string };
-      ACL: Record<string, unknown>;
-    }
-  | undefined {
-  const previousUploaderId = bookInfo.uploader?.objectId;
-  if (previousUploaderId === userObjectId) return undefined;
-
+): {
+  uploader: { __type: "Pointer"; className: "_User"; objectId: string };
+  ACL: Record<string, unknown>;
+} {
   const ACL = { ...bookInfo.ACL };
+  const previousUploaderId = bookInfo.uploader?.objectId;
   if (previousUploaderId) delete ACL[previousUploaderId];
   ACL[userObjectId] = { write: true };
   return {

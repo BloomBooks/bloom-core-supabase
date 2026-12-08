@@ -352,15 +352,20 @@ const newUploaderPointer = {
   objectId: "newUploader",
 } as const;
 
-Deno.test("books - changesToBecomeUploader changes nothing when the user is already the uploader", () => {
+Deno.test("books - changesToBecomeUploader keeps the write access of a user who is already the uploader", () => {
   const bookInfo = {
     uploader: { objectId: "previousUploader" },
     ACL: bookACLForUploaderTests(),
   };
-  assertEquals(
-    changesToBecomeUploader(bookInfo, "previousUploader"),
-    undefined
-  );
+  assertEquals(changesToBecomeUploader(bookInfo, "previousUploader"), {
+    uploader: {
+      __type: "Pointer",
+      className: "_User",
+      objectId: "previousUploader",
+    },
+    ACL: bookACLForUploaderTests(),
+  });
+  // The book's own ACL is left as it was.
   assertEquals(bookInfo.ACL, bookACLForUploaderTests());
 });
 
