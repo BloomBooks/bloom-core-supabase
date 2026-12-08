@@ -1,5 +1,9 @@
 import { assert, assertEquals, assertStringIncludes } from "@std/assert";
-import { getIdAndAction, canClientUpload } from "../books/utils.ts";
+import {
+  canClientUpload,
+  changesToBecomeUploader,
+  getIdAndAction,
+} from "../books/utils.ts";
 import {
   convertApiQueryParamsIntoParseAdditionalParams,
   convertApiQueryParamsIntoParseWhere,
@@ -334,4 +338,57 @@ Deno.test("books - reshape creates titles from allTitles with raw newline", () =
 Deno.test("books - reshape returns properly shaped uploader object", () => {
   const result = reshapeBookRecord(kAzureFixtureBook);
   assertEquals(result["uploader"], { email: "bob@example.com" });
+});
+
+const bookACLForUploaderTests = () => ({
+  "*": { read: true },
+  "role:moderator": { write: true },
+  previousUploader: { write: true },
+});
+
+Deno.test("books - changesToBecomeUploader changes nothing when the user is already the uploader", () => {
+  const bookInfo = {
+    uploader: { objectId: "previousUploader" },
+    ACL: bookACLForUploaderTests(),
+  };
+  assertEquals(
+    changesToBecomeUploader(bookInfo, "previousUploader"),
+    undefined
+  );
+  assertEquals(bookInfo.ACL, bookACLForUploaderTests());
+});
+
+Deno.test("books - changesToBecomeUploader moves the uploader and its write access to another user", () => {
+  const bookInfo = {
+    uploader: { objectId: "previousUploader" },
+    ACL: bookACLForUploaderTests(),
+  };
+  assertEquals(changesToBecomeUploader(bookInfo, "newUploader"), {
+    uploader: {
+      __type: "Pointer",
+      className: "_User",
+      objectId: "newUploader",
+    },
+    ACL: {
+      "*": { read: true },
+      "role:moderator": { write: true },
+      newUploader: { write: true },
+    },
+  });
+  // The book's own ACL is left as it was.
+  assertEquals(bookInfo.ACL, bookACLForUploaderTests());
+});
+
+Deno.test("books - changesToBecomeUploader gives write access to the user of a book that has no uploader", () => {
+  assertEquals(
+    changesToBecomeUploader({ ACL: { "*": { read: true } } }, "newUploader"),
+    {
+      uploader: {
+        __type: "Pointer",
+        className: "_User",
+        objectId: "newUploader",
+      },
+      ACL: { "*": { read: true }, newUploader: { write: true } },
+    }
+  );
 });
