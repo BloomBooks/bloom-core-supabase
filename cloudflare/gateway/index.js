@@ -124,7 +124,7 @@ function writeCache(env, ctx, cacheKey, body, seconds) {
 // upstreamUrl with the parameters in the query, the key placed as the module
 // says, and only Accept and User-Agent headers. Providers' security layers may
 // treat a request with no User-Agent as a bot (Pixabay asked us to send one).
-// Returns { url, method?, headers?, body? }.
+// Returns { url, method?, headers?, body? }; method defaults to GET.
 function defaultBuildRequest(module, params, key) {
   const url = new URL(module.upstreamUrl);
   for (const [name, value] of Object.entries(params)) {
@@ -136,7 +136,7 @@ function defaultBuildRequest(module, params, key) {
   } else {
     headers[module.key.name] = `${module.key.prefix ?? ""}${key}`;
   }
-  return { url: url.toString(), method: "GET", headers };
+  return { url: url.toString(), headers };
 }
 
 // The wait in seconds to report after a provider's 429: from the module's own
@@ -198,17 +198,18 @@ export async function handleGateway(
   }
   const params = normalized.params;
 
-  // 3. The cache.
-  const caching = module.cacheSeconds > 0;
-  const cacheKey = caching ? await cacheKeyFor(service, params) : null;
-  if (caching) {
+  // 3. The cache. cacheKey is null when the module doesn't cache.
+  const cacheKey = module.cacheSeconds > 0
+    ? await cacheKeyFor(service, params)
+    : null;
+  if (cacheKey) {
     const cached = await readCache(env, cacheKey);
     if (cached !== null) {
       logRequest(service, "hit", 200);
       return jsonResponse(cached, 200);
     }
   }
-  const cache = caching ? "miss" : "none";
+  const cache = cacheKey ? "miss" : "none";
 
   // 4. The provider request, built from scratch.
   const key = env[module.secretName];
@@ -243,7 +244,9 @@ export async function handleGateway(
     if (upstream.status === 200) {
       body = await upstream.text();
     } else {
-      await upstream.body?.cancel();
+      // Releasing the unread body is only cleanup; a failure there mustn't
+      // turn a 429 into "unavailable".
+      await upstream.body?.cancel().catch(() => {});
     }
   } catch (err) {
     const message = String(err?.message)
@@ -270,7 +273,7 @@ export async function handleGateway(
     logRequest(service, cache, 502, "upstream response is not JSON");
     return errorResponse(502, "unavailable");
   }
-  if (caching) {
+  if (cacheKey) {
     writeCache(env, ctx, cacheKey, body, module.cacheSeconds);
   }
   logRequest(service, cache, 200);

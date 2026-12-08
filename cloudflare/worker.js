@@ -37,8 +37,9 @@
  *
  * /v1/gateway/{service} is not proxied anywhere: the worker itself calls a
  * service we hold a key for (Pixabay so far), caching results in KV. See
- * gateway/index.js. The worker is several files, so deploy it with
- * wrangler (see README.md).
+ * gateway/index.js.
+ *
+ * Deploy with wrangler (see README.md, "Deploying").
  */
 
 import { handleGateway } from "./gateway/index.js";

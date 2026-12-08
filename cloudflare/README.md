@@ -302,9 +302,7 @@ auth headers get dropped on cross-origin redirects.
 ## How they were deployed (reference)
 
 Completed 2026-07-10; kept for reference (e.g. re-creating a worker from scratch). The worker was
-a single file then; the code-pasting steps below don't work for today's worker, so put its code in with
-`npx wrangler deploy` instead (see [Deploying](#deploying-wrangler-only)). The same
-script is deployed twice. **Stage 1** replaced the staging redirect rule on
+a single file then. The same script is deployed twice. **Stage 1** replaced the staging redirect rule on
 `staging-api.bloomlibrary.org` with the worker, pointed at our *staging* Supabase project, where
 we verified the proxying behavior without touching live traffic; **Stage 2** then did the same
 on `api.bloomlibrary.org`. The verification curls remain useful any time a worker changes.
@@ -318,8 +316,8 @@ All values are pre-filled in `wrangler.toml`; the Azure Functions app is
    inside the `bloomlibrary.org` zone, click the account name in the breadcrumb (or the
    "Manage Workers" button on the zone's Workers Routes page). Then: **Workers & Pages →
    Create application → Workers tab → Create Worker** → name it `bloom-api-router-staging` →
-   **Deploy** the starter (code can't be pasted at this step) → **Edit code** → replace the
-   starter with the contents of `worker.js` (it's an ES-module worker) → **Save and deploy**.
+   **Deploy** the starter, then deploy the worker's code with Wrangler (see
+   [Deploying](#deploying-wrangler-only)).
 2. **Variables** (worker → Settings → Variables and Secrets, plaintext):
    - `SUPABASE_FUNCTIONS_HOST` = `mwatyhkxsprxgnkcbalq.supabase.co` (staging Supabase project)
    - `ORIGIN_HOST` = `bloom-functions.azurewebsites.net`
@@ -394,9 +392,8 @@ Each migration phase adds the function's name to a worker's `SUPABASE_FUNCTIONS`
 `wrangler.toml` and redeploys it: staging's first, production's after we verify.
 
 A developer's Wrangler login can deploy without the dashboard. Run Wrangler from a scratch
-folder holding a copy of `worker.js`, `gateway/` and a minimal `wrangler.toml` (the worker's
-`name`, `main`, `compatibility_date`, `[vars]`, the `GATEWAY_CACHE` KV binding and
-`[observability]`, no routes). Then `wrangler versions upload` and
+folder holding a copy of `worker.js`, `gateway/` and `wrangler.toml`, with the `routes` lines
+deleted from the copy, so every other setting deploys as checked in. Then `wrangler versions upload` and
 `wrangler versions deploy <id>@100%`; secrets carry over. Before deploying, note the live
 version (`wrangler deployments status`) for rollback, and check that staging isn't running
 another branch's work. The dashboard's "Add route" button may be disabled for a developer; the

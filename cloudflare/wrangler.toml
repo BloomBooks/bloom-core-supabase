@@ -3,8 +3,6 @@
 #   Staging:    npx wrangler deploy --env staging
 #   Production: npx wrangler deploy --env=""
 # (or `versions upload` then `versions deploy`; see README.md)
-# Deploy with wrangler only: worker.js imports gateway/*.js, which wrangler
-# bundles; pasting worker.js into the dashboard editor doesn't work.
 
 name = "bloom-api-router"
 main = "worker.js"
@@ -42,9 +40,13 @@ binding = "GATEWAY_CACHE"
 id = "4cb143d919be4414a5c08bf60a4f26a3"
 
 # Workers logs: the gateway logs each request (service, cache hit or miss,
-# status).
+# status). Traces stay off: a trace could record the provider request's URL,
+# which holds the key.
 [observability]
 enabled = true
+
+[observability.traces]
+enabled = false
 
 # ---------------------------------------------------------------------------
 # Staging: same script on a test hostname, pointed at the STAGING Supabase
@@ -77,3 +79,6 @@ id = "35122210d71e41dfb97b3d849b76f1f9"
 
 [env.staging.observability]
 enabled = true
+
+[env.staging.observability.traces]
+enabled = false
