@@ -6,7 +6,7 @@
  * layer for that migration:
  *
  *   - Requests whose function name (the first path segment after /v1/) is listed in
- *     SUPABASE_FUNCTIONS are PROXIED — not redirected — to the Supabase project,
+ *     the SUPABASE_FUNCTIONS variable are PROXIED — not redirected — to the Supabase project,
  *     rewriting /v1/<fn>/... to /functions/v1/<fn>/...
  *   - Everything else goes to the Azure Functions app: to the host named by the
  *     ORIGIN_HOST variable if set (staging), otherwise straight through to the
@@ -20,8 +20,9 @@
  * because redirects break CORS preflights, convert POSTs to GETs, and drop auth
  * headers on cross-origin hops — see MIGRATION-PLAN.md §2a.
  *
- * To migrate a function: add its name to SUPABASE_FUNCTIONS and redeploy.
- * To roll back a function: remove its name and redeploy.
+ * To migrate a function: add its name to the environment's SUPABASE_FUNCTIONS
+ * in wrangler.toml and redeploy. To roll back a function: remove its name and
+ * redeploy.
  *
  * fs is special: the function only looks up the book and answers with a 302 to
  * the file on S3; this worker follows that redirect itself and streams the file
@@ -33,16 +34,30 @@
  * README.md). Files whose version fs reports are cached here (see handleFs).
  *
  * social is special too: its page is re-served as HTML (see asSocialPage).
+ *
+ * /v1/gateway/{service} is not proxied anywhere: the worker itself calls a
+ * service we hold a key for (Pixabay so far), caching results in KV. See
+ * gateway/index.js.
+ *
+ * Deploy with wrangler (see README.md, "Deploying").
  */
 
-// Function names that have been migrated to Supabase.
-// NOTE: this is the URL path segment, which is not always the repo folder name
-// (e.g. the "subscriptions" function is reached at /v1/subscriptionInfo).
-const SUPABASE_FUNCTIONS = new Set([
-  "fs",
-  "social",
-  "subscriptionInfo",
-]);
+import { handleGateway } from "./gateway/index.js";
+
+// The function names that this environment routes to Supabase: the
+// SUPABASE_FUNCTIONS array in wrangler.toml, which differs between staging and
+// production. A deploy without it is broken, so the worker throws rather than
+// quietly sending every function to Azure.
+// NOTE: a name is the URL path segment, which is not always the repo folder
+// name (e.g. the "subscriptions" function is reached at /v1/subscriptionInfo).
+function supabaseFunctions(env) {
+  if (!Array.isArray(env.SUPABASE_FUNCTIONS)) {
+    throw new Error(
+      "SUPABASE_FUNCTIONS is missing from this environment's vars in wrangler.toml"
+    );
+  }
+  return new Set(env.SUPABASE_FUNCTIONS);
+}
 
 // Fetch `url`, carrying over the incoming request's method, headers, and
 // (streaming) body; `init` can override parts of the request. `headers` sets
@@ -414,7 +429,8 @@ async function handleFs(url, request, supabaseRequestHeaders, fs) {
 }
 
 export default {
-  async fetch(request, env) {
+  // Routes one request: the gateway, a migrated Supabase function, or Azure.
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     url.protocol = "https:";
     url.port = "";
@@ -424,7 +440,12 @@ export default {
 
     const match = url.pathname.match(/^\/v1\/([^/]+)(\/.*)?$/);
 
-    if (match && SUPABASE_FUNCTIONS.has(match[1])) {
+    // The gateway answers itself; nothing under /v1/gateway reaches Azure.
+    if (match && match[1] === "gateway") {
+      return handleGateway(request, env, ctx, match[2] ?? "");
+    }
+
+    if (match && supabaseFunctions(env).has(match[1])) {
       // Migrated: rewrite https://<host>/v1/<fn>/<rest>?<query>
       //     to https://<project>.supabase.co/functions/v1/<fn>/<rest>?<query>
       // For fs, <rest> and <query> lose any version first: the function
