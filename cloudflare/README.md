@@ -16,6 +16,81 @@ hostname; everything else passes through to the Azure origin exactly as before.
 For `fs` the worker does more: it also **carries the file bytes** — see
 [fs: the worker carries the file bodies](#fs-the-worker-carries-the-file-bodies).
 
+`/v1/gateway/{service}` is answered by the worker itself: it calls a service we hold a key for,
+so the key never ships in Bloom Desktop — see [The gateway](#the-gateway-v1gatewayservice).
+
+## Deploying: wrangler only
+
+The worker is several files (`worker.js` imports `gateway/*.js`), so **deploy it with Wrangler**,
+which bundles them; pasting `worker.js` into the dashboard editor doesn't work. From this
+folder:
+
+```bash
+npx wrangler deploy --env staging   # bloom-api-router-staging
+npx wrangler deploy --env=""        # bloom-api-router (production)
+```
+
+`wrangler deploy` also reads and sets the worker's routes, which needs a Cloudflare role that may
+edit them. With a role that can't, upload a version and then deploy it; the routes stay as they
+are:
+
+```bash
+npx wrangler versions upload --env staging
+npx wrangler versions deploy --env staging
+```
+
+`wrangler.toml` holds the routes, variables, KV bindings and the Workers logs setting. Secrets are
+set separately with `npx wrangler secret put <NAME>` (plus `--env staging`).
+
+## The gateway: `/v1/gateway/{service}`
+
+Desktop calls `https://api.bloomlibrary.org/v1/gateway/{service}?...` instead of the provider, and
+the worker adds our key. The only service so far is **Pixabay** image search
+(`/v1/gateway/pixabay`). Old Desktops never update, so the URL, the parameters, the response and
+the error format are a long-lived contract.
+
+Code: [`gateway/index.js`](gateway/index.js) is the pipeline every request goes through;
+[`gateway/pixabay.js`](gateway/pixabay.js) is Pixabay's module (its settings and how it turns
+Desktop's query into Pixabay's). Adding a service is a module file, one line in the `SERVICES`
+registry, a worker secret, and a sample request in the tests.
+
+How a request goes through the pipeline (the cache, the provider request built from scratch,
+the error format `{ code, retryAfterSeconds? }` and the log line) is described in
+[`gateway/index.js`](gateway/index.js). Rate limits are a rate-limiting rule on the route in the
+Cloudflare dashboard, which runs before the worker; nothing in code.
+
+**Pixabay** (`/v1/gateway/pixabay`):
+
+- Takes `q` (trimmed and lowercased; at most 100 characters) and `page` (default 1), or a numeric
+  `id` (the lookup behind a pasted Pixabay link), plus an optional `lang`, kept only if it is one
+  of the [26 languages Pixabay supports](https://pixabay.com/api/docs/) and otherwise `en`. Other
+  parameters are ignored; the worker always sends `safesearch=true` and, for searches,
+  `per_page=20`.
+- Upstream `https://pixabay.com/api/`, key in the `key` query parameter from the worker secret
+  **`PIXABAY_KEY`**.
+- 200s are cached in KV for **24 hours** (`PIXABAY_CACHE_SECONDS`), as Pixabay requires.
+- A Pixabay 429 becomes `{ "code": "busy", "retryAfterSeconds": N }`, N from Pixabay's
+  `X-RateLimit-Reset`, or from `Retry-After` when that is all Pixabay sends.
+
+**Setting it up** (once per worker; staging first):
+
+1. Each worker has its own KV namespace, bound as `GATEWAY_CACHE` in `wrangler.toml`. A new
+   worker needs one of its own (`npx wrangler kv namespace create <name>`), with its id in that
+   worker's `kv_namespaces` entry.
+2. `npx wrangler secret put PIXABAY_KEY` (and `--env staging`).
+3. Deploy (above). Workers logs are on in `wrangler.toml` (`[observability]`).
+
+**Verification** (staging shown):
+
+```bash
+# 200 with Pixabay's JSON and Access-Control-Allow-Origin: *; run twice, and the logs show a miss then a hit
+curl -sD - "https://staging-api.bloomlibrary.org/v1/gateway/pixabay?q=cat&page=1"
+# 400 {"code":"badRequest"}
+curl -sD - "https://staging-api.bloomlibrary.org/v1/gateway/pixabay?page=1"
+# 404 {"code":"unavailable"}
+curl -sD - "https://staging-api.bloomlibrary.org/v1/gateway/nosuchservice"
+```
+
 ## fs: the worker carries the file bodies
 
 **Why:** Edge Function response bytes count as uncached Supabase egress. When the `fs` function
@@ -157,8 +232,8 @@ every push to `develop`, to **production** on every push to `main`. So:
 3. **Merge the PR to `develop`** (deploys the redirecting function to staging). Run the
    verification below against `staging-api.bloomlibrary.org`, including the direct-call 401.
 4. **Ops:** add the same value as an encrypted secret on `bloom-api-router` (production; `npx
-   wrangler secret put BLOOM_WORKER_SECRET`) and redeploy with the new `worker.js`, keeping
-   production's own `SUPABASE_FUNCTIONS` list. Verify production fs is unchanged.
+   wrangler secret put BLOOM_WORKER_SECRET`) and redeploy with the new `worker.js`. Verify
+   production fs is unchanged.
 5. **Merge `develop` to `main`** (deploys the function to production). Verify production again,
    then watch the Supabase egress graph drop.
 
@@ -192,7 +267,7 @@ worker can stay; it passes the old function's 200s through.
 
 `supabase/functions/tests/cloudflare-worker-test.ts` unit-tests the worker under Deno (part of
 `pnpm test`). To run the real worker in `workerd` against a locally served function, copy
-`worker.js` and `wrangler.toml` to a scratch folder; in the copy change `url.protocol = "https:"`
+`worker.js`, `gateway/` and `wrangler.toml` to a scratch folder; in the copy change `url.protocol = "https:"`
 and `url.port = ""` to `"http:"` and the function's port, and set
 `SUPABASE_FUNCTIONS_HOST = "localhost"`; run `npx wrangler dev --var
 BLOOM_WORKER_SECRET:<the value in your .env.local>` there and curl
@@ -207,9 +282,9 @@ Both workers are live:
 | `bloom-api-router-staging` | `staging-api.bloomlibrary.org/v1/*` | `mwatyhkxsprxgnkcbalq.supabase.co` (staging project) | `bloom-functions.azurewebsites.net` |
 | `bloom-api-router` | `api.bloomlibrary.org/v1/*`, `social.bloomlibrary.org/v1/social*` | `sekpsuviwfhzzznzrdgx.supabase.co` (production project) | (not set — falls through to the zone's origin) |
 
-Production routes **`fs` and `social`** to Supabase (its own hand-edited `SUPABASE_FUNCTIONS`
-list); staging routes every function in this repo's list. All other `/v1/*` traffic still goes
-to the Azure Functions app. Each function we migrate is a one-line addition — see
+Each worker routes the functions in its own `SUPABASE_FUNCTIONS` variable in `wrangler.toml` to
+Supabase: production **`fs` and `social`**, staging every function migrated so far. All other
+`/v1/*` traffic still goes to the Azure Functions app. Each function we migrate is a one-line addition — see
 [Ongoing changes](#ongoing-changes-adding-a-function) below.
 
 The workers replaced two 302 **Redirect Rules** (`supabase edge functions` and
@@ -220,14 +295,14 @@ auth headers get dropped on cross-origin redirects.
 
 ## Files
 
-- [`worker.js`](worker.js) — the worker (ES module, no dependencies, no build step)
-- [`wrangler.toml`](wrangler.toml) — config if you deploy with Wrangler; also the reference for
-  the routes/variables listed below if you use the dashboard
+- [`worker.js`](worker.js) — the worker's entry point and router (ES module, no dependencies)
+- [`gateway/`](gateway/) — the gateway pipeline and one module per service
+- [`wrangler.toml`](wrangler.toml) — the deployment config: routes, variables, KV bindings, logs
 
 ## How they were deployed (reference)
 
-Completed 2026-07-10; kept for reference (e.g. re-creating a worker from scratch). The same
-script is deployed twice. **Stage 1** replaced the staging redirect rule on
+Completed 2026-07-10; kept for reference (e.g. re-creating a worker from scratch). The worker was
+a single file then. The same script is deployed twice. **Stage 1** replaced the staging redirect rule on
 `staging-api.bloomlibrary.org` with the worker, pointed at our *staging* Supabase project, where
 we verified the proxying behavior without touching live traffic; **Stage 2** then did the same
 on `api.bloomlibrary.org`. The verification curls remain useful any time a worker changes.
@@ -241,8 +316,8 @@ All values are pre-filled in `wrangler.toml`; the Azure Functions app is
    inside the `bloomlibrary.org` zone, click the account name in the breadcrumb (or the
    "Manage Workers" button on the zone's Workers Routes page). Then: **Workers & Pages →
    Create application → Workers tab → Create Worker** → name it `bloom-api-router-staging` →
-   **Deploy** the starter (code can't be pasted at this step) → **Edit code** → replace the
-   starter with the contents of `worker.js` (it's an ES-module worker) → **Save and deploy**.
+   **Deploy** the starter, then deploy the worker's code with Wrangler (see
+   [Deploying](#deploying-wrangler-only)).
 2. **Variables** (worker → Settings → Variables and Secrets, plaintext):
    - `SUPABASE_FUNCTIONS_HOST` = `mwatyhkxsprxgnkcbalq.supabase.co` (staging Supabase project)
    - `ORIGIN_HOST` = `bloom-functions.azurewebsites.net`
@@ -273,11 +348,9 @@ curl -sD - -o /dev/null "https://staging-api.bloomlibrary.org/v1/subscriptionInf
 
 ### Stage 2 — production worker (after staging is confirmed)
 
-> ⚠️ `worker.js` in this folder lists **every** migrated function in
-> `SUPABASE_FUNCTIONS`, which is right for staging but would cut all production
-> traffic over at once. For the production worker, edit that list down to just
-> `"fs"` before deploying; we will then ask for one-line extensions as each
-> function passes staging verification (each is an instant rollback if needed).
+> Production's `SUPABASE_FUNCTIONS` (in `wrangler.toml`) lists only the functions moved so
+> far, starting with `fs`; it grows one function at a time as each passes staging
+> verification (each is an instant rollback if needed).
 
 1. **Create the worker**: same steps as Stage 1, same script, named `bloom-api-router`.
 2. **Variable**: `SUPABASE_FUNCTIONS_HOST` = `sekpsuviwfhzzznzrdgx.supabase.co`
@@ -315,12 +388,12 @@ Also load https://bloomlibrary.org and confirm book thumbnails render (they come
 
 ## Ongoing changes: adding a function
 
-Each migration phase is a one-line change to the `SUPABASE_FUNCTIONS` list in
-`worker.js` plus a redeploy — staging worker first, production after we verify.
+Each migration phase adds the function's name to a worker's `SUPABASE_FUNCTIONS` variable in
+`wrangler.toml` and redeploys it: staging's first, production's after we verify.
 
 A developer's Wrangler login can deploy without the dashboard. Run Wrangler from a scratch
-folder holding a copy of `worker.js` and a minimal `wrangler.toml` (the worker's `name`,
-`main`, `compatibility_date` and `[vars]`, no routes). Then `wrangler versions upload` and
+folder holding a copy of `worker.js`, `gateway/` and `wrangler.toml`, with the `routes` lines
+deleted from the copy, so every other setting deploys as checked in. Then `wrangler versions upload` and
 `wrangler versions deploy <id>@100%`; secrets carry over. Before deploying, note the live
 version (`wrangler deployments status`) for rollback, and check that staging isn't running
 another branch's work. The dashboard's "Add route" button may be disabled for a developer; the
@@ -333,7 +406,7 @@ Done 2026-12-02. Kept for reference and rollback.
 
 `social` is served on two hosts, so it needs a route as well as the list entry:
 
-1. Add `"social"` to `SUPABASE_FUNCTIONS` in the production worker's code.
+1. Add `social` to production's `SUPABASE_FUNCTIONS`.
 2. Add the route `social.bloomlibrary.org/v1/social*` (as in `wrangler.toml`). Only `social`
    moves on that host; its other paths keep going to Azure.
 

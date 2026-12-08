@@ -1,8 +1,8 @@
 # Wrangler config for the Bloom API routing worker.
 # Two deployments of the same script:
 #   Staging:    npx wrangler deploy --env staging
-#   Production: npx wrangler deploy
-# (or paste worker.js into the dashboard editor twice — see README.md)
+#   Production: npx wrangler deploy --env=""
+# (or `versions upload` then `versions deploy`; see README.md)
 
 name = "bloom-api-router"
 main = "worker.js"
@@ -17,6 +17,13 @@ routes = [
 [vars]
 # Hostname of the PRODUCTION Supabase project's edge-functions endpoint.
 SUPABASE_FUNCTIONS_HOST = "sekpsuviwfhzzznzrdgx.supabase.co"
+# The functions production routes to Supabase (URL path segments); everything
+# else stays on Azure. Production moves one function at a time, after staging
+# has run it (see README.md, "Ongoing changes").
+SUPABASE_FUNCTIONS = [
+  "fs",
+  "social",
+]
 # BLOOM_WORKER_SECRET is deliberately NOT here: it is an encrypted worker
 # secret (`npx wrangler secret put BLOOM_WORKER_SECRET`, plus `--env staging`
 # for staging), the same value on staging and production, matching the
@@ -24,6 +31,22 @@ SUPABASE_FUNCTIONS_HOST = "sekpsuviwfhzzznzrdgx.supabase.co"
 # ORIGIN_HOST deliberately NOT set in production: non-migrated paths fall
 # through to the zone's existing origin config for api.bloomlibrary.org
 # (the Azure Functions app), exactly as today.
+# PIXABAY_KEY (the gateway's Pixabay key) is also an encrypted worker secret:
+# `npx wrangler secret put PIXABAY_KEY`, plus `--env staging` for staging.
+
+# The gateway's cache of provider responses (see gateway/index.js).
+[[kv_namespaces]]
+binding = "GATEWAY_CACHE"
+id = "4cb143d919be4414a5c08bf60a4f26a3"
+
+# Workers logs: the gateway logs each request (service, cache hit or miss,
+# status). Traces stay off: a trace could record the provider request's URL,
+# which holds the key.
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = false
 
 # ---------------------------------------------------------------------------
 # Staging: same script on a test hostname, pointed at the STAGING Supabase
@@ -39,6 +62,23 @@ routes = [
 # same host the existing "supabase edge functions - staging" redirect rule
 # points at.
 SUPABASE_FUNCTIONS_HOST = "mwatyhkxsprxgnkcbalq.supabase.co"
+# Staging routes every function this repo has migrated to Supabase.
+SUPABASE_FUNCTIONS = [
+  "fs",
+  "social",
+  "subscriptionInfo",
+]
 # The Azure Functions app (the DNS target of api.bloomlibrary.org). Needed on
 # staging so non-fs paths on staging-api.bloomlibrary.org reach Azure.
 ORIGIN_HOST = "bloom-functions.azurewebsites.net"
+
+# Not inherited from the top level: staging has its own namespace.
+[[env.staging.kv_namespaces]]
+binding = "GATEWAY_CACHE"
+id = "35122210d71e41dfb97b3d849b76f1f9"
+
+[env.staging.observability]
+enabled = true
+
+[env.staging.observability.traces]
+enabled = false

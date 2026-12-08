@@ -88,9 +88,10 @@ the redirect with a true proxy before migrating anything beyond `fs`.**
 The rest of the routing is documented in Appendix A.
 
 This routing layer is the cutover/rollback lever for the whole migration: each function migrates
-by adding one entry to the worker's `SUPABASE_FUNCTIONS` list, and rolls back by removing it.
-It is version-controlled in [`cloudflare/worker.js`](cloudflare/worker.js) (deployed by the ops
-team); keep Appendix A current as routes change.
+by adding one entry to a worker's `SUPABASE_FUNCTIONS` list, and rolls back by removing it.
+Each environment's list is version-controlled in [`cloudflare/wrangler.toml`](cloudflare/wrangler.toml)
+and the routing in [`cloudflare/worker.js`](cloudflare/worker.js); keep Appendix A current as
+routes change.
 
 ### §2a. Why the current redirect approach must change before Phase 1+
 
@@ -543,12 +544,10 @@ operational, in this order:
    upload (upload-start → S3 sync → upload-finish → status polling); `stats` against the
    analytics DB (confirms the firewall accepts Supabase egress); safe-mode `bookCleanup` runs
    compared against what the Azure timer deletes.
-4. **Ops deploys the production worker** (Stage 2). ⚠️ The checked-in `cloudflare/worker.js`
-   lists **all** migrated functions, so deploying it verbatim cuts everything over at once.
-   For production, start `SUPABASE_FUNCTIONS` with just `"fs"` and extend it one function at a
-   time as each passes staging verification; each extension is an instant-rollback one-line
-   change. `social` needs no special ordering (see Phase 1), but it also needs a route on its
-   own host ("Moving `social`" in `cloudflare/README.md`).
+4. **Ops deploys the production worker** (Stage 2). Production's `SUPABASE_FUNCTIONS` in
+   `cloudflare/wrangler.toml` starts with just `fs` and is extended one function at a time as
+   each passes staging verification; each extension is an instant-rollback one-line change.
+   `social` needs no special ordering (see Phase 1), but it also needs a route on its own host ("Moving `social`" in `cloudflare/README.md`).
 5. **Timers**: uncomment the bookCleanup workflow schedule only after step 3's safe-mode
    comparison and after disabling the Azure timer (never both live). Disable the Azure
    contentfulToCrowdin timer once the GitHub cron has succeeded a few days in a row.
@@ -574,8 +573,9 @@ replaced the 302 Redirect Rules (Phase 0.5).
 
 | Hostname / path | Mechanism | Destination | Notes |
 | --- | --- | --- | --- |
-| `api.bloomlibrary.org/v1/*` | Worker `bloom-api-router` — server-side **proxy** | `fs` → `sekpsuviwfhzzznzrdgx.supabase.co` (prod Supabase); everything else falls through to the zone origin (Azure) | path rewritten `/v1/<fn>` → `/functions/v1/<fn>` in [`cloudflare/worker.js`](cloudflare/worker.js); for `fs` the worker follows the function's 302 and streams the file from S3 itself |
-| `staging-api.bloomlibrary.org/v1/*` | Worker `bloom-api-router-staging` — **proxy** | `fs` → `mwatyhkxsprxgnkcbalq.supabase.co` (staging Supabase); everything else → Azure via `ORIGIN_HOST` | same script as production |
+| `api.bloomlibrary.org/v1/*` | Worker `bloom-api-router` — server-side **proxy** | the functions in production's `SUPABASE_FUNCTIONS` (`fs`, `social`) → `sekpsuviwfhzzznzrdgx.supabase.co` (prod Supabase); everything else falls through to the zone origin (Azure) | each worker's list is in [`cloudflare/wrangler.toml`](cloudflare/wrangler.toml); path rewritten `/v1/<fn>` → `/functions/v1/<fn>` in [`cloudflare/worker.js`](cloudflare/worker.js); for `fs` the worker follows the function's 302 and streams the file from S3 itself |
+| `staging-api.bloomlibrary.org/v1/*` | Worker `bloom-api-router-staging` — **proxy** | the functions in staging's `SUPABASE_FUNCTIONS` (`fs`, `social`, `subscriptionInfo`) → `mwatyhkxsprxgnkcbalq.supabase.co` (staging Supabase); everything else → Azure via `ORIGIN_HOST` | same script as production |
+| `/v1/gateway/*` on both hosts above | answered by the Worker itself | the provider each service module names (Pixabay so far), with a key the worker holds | never reaches Supabase or Azure; see "The gateway" in `cloudflare/README.md` |
 | *(disabled)* Redirect Rules `supabase edge functions` / `... - staging` | **302** on `/v1/fs/*` | prod / staging Supabase | disabled 2026-07-10; kept in the dashboard for instant rollback |
 | `api.bloomlibrary.org/*` (rest) | proxied DNS record | `bloom-functions.azurewebsites.net` (Azure Functions app) | Azure `Request-Context` header visible in responses; the Worker's fall-through relies on this record |
 | `social.bloomlibrary.org/v1/social*` | Worker route on `bloom-api-router` (since 2026-12-02) | prod Supabase `social` | the worker forwards the public URL so `og:url` keeps this host (see "Moving `social`" in `cloudflare/README.md`) |
