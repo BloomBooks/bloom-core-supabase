@@ -13,6 +13,9 @@ export type User = {
   sessionToken: string;
 };
 
+// A Parse ACL: keys are user ids, "*" or "role:<name>".
+export type BookACL = Record<string, { read?: boolean; write?: boolean }>;
+
 export type Book = {
   objectId: string;
   uploader: User;
@@ -24,7 +27,7 @@ export type Book = {
   updateSource: string;
   uploadPendingTimestamp: number;
   inCirculation: boolean;
-  ACL: Record<string, any>;
+  ACL: BookACL;
   harvestState: string;
 };
 
@@ -378,8 +381,8 @@ export default class BloomParseServer {
 
   // This function logs in to the parse server using a hard-coded user name ("api-super-user").
   // That account has a parse server "role" which is allowed to modify all book records.
-  // We use it when a user has permission to upload a book by being a collection editor
-  // (as opposed to being the book uploader).
+  // We use it when a user has permission to change a book but the book record's ACL doesn't let
+  // them: a collection editor who isn't the uploader, or an uploader whose ACL entry is missing.
   private async loginAsApiSuperUser(): Promise<string> {
     let password;
     switch (this.environment) {
@@ -395,7 +398,7 @@ export default class BloomParseServer {
 
   // Be sure you've already checked that the user has permissions to perform the operation on this book.
   public async loginAsApiSuperUserIfNeeded(userInfo: User, bookInfo: Book) {
-    if (!BloomParseServer.isUploader(userInfo, bookInfo)) {
+    if (bookInfo.ACL?.[userInfo.objectId]?.write !== true) {
       return await this.loginAsApiSuperUser();
     }
     return undefined;

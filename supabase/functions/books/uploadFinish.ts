@@ -11,7 +11,7 @@ import {
 } from "../_shared/longRunningOperations.ts";
 import {
   BookUploadErrorCode,
-  changesToBecomeUploader,
+  bookACL,
   handleBookUploadError,
 } from "./utils.ts";
 
@@ -158,11 +158,15 @@ export async function longRunningUploadFinish(input: {
     iso: new Date().toISOString(),
   };
   if (becomeUploader) {
-    Object.assign(
-      bookRecord,
-      changesToBecomeUploader(bookInfo!, userInfo.objectId)
-    );
+    bookRecord.uploader = {
+      __type: "Pointer",
+      className: "_User",
+      objectId: userInfo.objectId,
+    };
   }
+  bookRecord.ACL = bookACL(
+    becomeUploader ? userInfo.objectId : bookInfo!.uploader?.objectId
+  );
   try {
     let apiSuperUserSessionToken = null;
     if (!isModerator) {

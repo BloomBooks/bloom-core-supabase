@@ -1,4 +1,4 @@
-import BloomParseServer from "../_shared/BloomParseServer.ts";
+import BloomParseServer, { BookACL } from "../_shared/BloomParseServer.ts";
 import { Environment } from "../_shared/utils.ts";
 import { handleError } from "../_shared/longRunningOperations.ts";
 
@@ -20,29 +20,16 @@ export function getIdAndAction(
   return [id, action];
 }
 
-// The fields to change in a book record so that the given user becomes its uploader: the
-// uploader pointer, and a copy of the book's ACL in which write access moves from the previous
-// uploader to the user. The previous uploader's entry is deleted before the user's is added,
-// because the user may already be the uploader; in the other order the user would lose their own
-// write entry, and only a moderator could change the book after that (BL-17098).
-export function changesToBecomeUploader(
-  bookInfo: {
-    uploader?: { objectId: string };
-    ACL?: Record<string, unknown>;
-  },
-  userObjectId: string
-): {
-  uploader: { __type: "Pointer"; className: "_User"; objectId: string };
-  ACL: Record<string, unknown>;
-} {
-  const ACL = { ...bookInfo.ACL };
-  const previousUploaderId = bookInfo.uploader?.objectId;
-  if (previousUploaderId) delete ACL[previousUploaderId];
-  ACL[userObjectId] = { write: true };
-  return {
-    uploader: { __type: "Pointer", className: "_User", objectId: userObjectId },
-    ACL,
+// The ACL that a book record gets when an upload finishes, the same as cloud code gives a new book:
+// anyone may read the book, and only moderators and its uploader may change it. It is built afresh
+// rather than from the stored ACL, so an uploader whose entry is missing gets it back.
+export function bookACL(uploaderObjectId: string | undefined): BookACL {
+  const ACL: BookACL = {
+    "*": { read: true },
+    "role:moderator": { write: true },
   };
+  if (uploaderObjectId) ACL[uploaderObjectId] = { write: true };
+  return ACL;
 }
 
 export async function canClientUpload(version: string, env: Environment) {
