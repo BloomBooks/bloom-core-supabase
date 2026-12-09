@@ -9,7 +9,11 @@ import {
   createResponseWithAcceptedStatusAndStatusUrl,
   startLongRunningOperation,
 } from "../_shared/longRunningOperations.ts";
-import { BookUploadErrorCode, handleBookUploadError } from "./utils.ts";
+import {
+  BookUploadErrorCode,
+  bookACL,
+  handleBookUploadError,
+} from "./utils.ts";
 
 // upload-finish is a long-running function (see the status function).
 // The client calls it to finalize the upload of a new or existing book.
@@ -159,12 +163,10 @@ export async function longRunningUploadFinish(input: {
       className: "_User",
       objectId: userInfo.objectId,
     };
-
-    // Switch ACL (row-level permissions) to the new uploader
-    bookRecord.ACL = bookInfo!.ACL;
-    bookRecord.ACL[userInfo.objectId] = { write: true };
-    delete bookRecord.ACL[bookInfo!.uploader.objectId];
   }
+  bookRecord.ACL = bookACL(
+    becomeUploader ? userInfo.objectId : bookInfo!.uploader?.objectId
+  );
   try {
     let apiSuperUserSessionToken = null;
     if (!isModerator) {
