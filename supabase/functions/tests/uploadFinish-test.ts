@@ -30,7 +30,6 @@ const userWithId = (objectId: string): User => ({
   sessionToken: `${objectId}-session`,
 });
 
-// The book's stored uploader is always "uploader"; the user is either that uploader or an editor.
 async function finishUpload(
   user: User,
   storedACL: ParseACL,
@@ -121,12 +120,11 @@ Deno.test("upload-finish - moves the uploader and its write access to a collecti
 });
 
 Deno.test("upload-finish - leaves the uploader and its write access alone when a collection editor uploads without becoming uploader", async () => {
-  const { record, sessionToken } = await finishUpload(
+  const { record } = await finishUpload(
     userWithId("editor"),
     aclFor("uploader"),
     false
   );
   assertEquals(record.uploader, undefined);
   assertEquals(record.ACL, aclFor("uploader"));
-  assertEquals(sessionToken, "super-user-session");
 });

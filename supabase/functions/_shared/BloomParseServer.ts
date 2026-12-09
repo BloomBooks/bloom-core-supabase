@@ -438,7 +438,7 @@ export default class BloomParseServer {
   }
 
   // Helper methods for permission checking
-  private static isUploader(userInfo: User, bookInfo: Book) {
+  public static isUploader(userInfo: User, bookInfo: Book) {
     if (!bookInfo?.uploader?.objectId) return false;
     if (!userInfo?.objectId) return false;
 
