@@ -7,6 +7,10 @@
 name = "bloom-api-router"
 main = "worker.js"
 compatibility_date = "2026-07-01"
+# The worker is served only on the routes below: no workers.dev address and no
+# preview URLs. Staging inherits both settings.
+workers_dev = false
+preview_urls = false
 
 routes = [
   { pattern = "api.bloomlibrary.org/v1/*", zone_name = "bloomlibrary.org" },
