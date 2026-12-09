@@ -295,8 +295,9 @@ async function handleDelete(
         let superUserSessionToken = null;
         if (!isModerator) {
           // Moderators and the book uploader have row-level permission to modify or delete
-          // the book record in the database. Collection editors, and an uploader whose ACL entry
-          // is missing, must make use of the super user to gain that permission in the database.
+          // the book record in the database. Collection editors must make use of the super user to
+          // gain that permission, and loginAsApiSuperUserIfNeeded also falls back to it for a broken
+          // record whose uploader has no write entry.
           superUserSessionToken = await parseServer.loginAsApiSuperUserIfNeeded(
             userInfo,
             bookInfo

@@ -1,7 +1,7 @@
 import { assertEquals } from "@std/assert";
 import BloomParseServer, {
   Book,
-  BookACL,
+  ParseACL,
   User,
 } from "../_shared/BloomParseServer.ts";
 import { getS3UrlFromPrefix } from "../_shared/s3.ts";
@@ -14,12 +14,12 @@ import { longRunningUploadFinish } from "../books/uploadFinish.ts";
 const env = Environment.UNITTEST;
 const bookId = "book1";
 
-const aclFor = (uploader: string): BookACL => ({
+const aclFor = (uploader: string): ParseACL => ({
   "*": { read: true },
   "role:moderator": { write: true },
   [uploader]: { write: true },
 });
-const lockedOutACL: BookACL = {
+const lockedOutACL: ParseACL = {
   "*": { read: true },
   "role:moderator": { write: true },
 };
@@ -33,7 +33,7 @@ const userWithId = (objectId: string): User => ({
 // The book's stored uploader is always "uploader"; the user is either that uploader or an editor.
 async function finishUpload(
   user: User,
-  storedACL: BookACL,
+  storedACL: ParseACL,
   becomeUploader: boolean
 ) {
   const prototype = BloomParseServer.prototype as any;
