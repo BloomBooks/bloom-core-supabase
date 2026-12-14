@@ -914,3 +914,127 @@ Deno.test("opds - the page size comes from OPDS_PAGE_SIZE, 500 when it is unset 
   }
   assertEquals(kDefaultOpdsPageSize, 500);
 });
+
+// --- pages written for the routing worker (handler.ts, placeholders.ts) ---
+
+import { handleOpdsRequest } from "../opds/handler.ts";
+import {
+  kAccountParams,
+  kEmbargoDaysHeader,
+  kRefParam,
+} from "../opds/placeholders.ts";
+
+const kTestWorkerSecret = "opds-test-worker-secret";
+const kAccountKey = "pat@example.com:AcctSecret1234";
+
+// Answers `query` with the handler while BLOOM_WORKER_SECRET is set and a
+// fake Parse serves the books; `headers` are the request's. Returns the
+// response's status and text, and the books queries Parse got.
+async function askHandler(
+  query: string,
+  headers: Record<string, string>
+): Promise<{ status: number; text: string; bookQueries: Record<string, any>[] }> {
+  const previous = Deno.env.get("BLOOM_WORKER_SECRET");
+  Deno.env.set("BLOOM_WORKER_SECRET", kTestWorkerSecret);
+  let status = 0;
+  let text = "";
+  try {
+    const bookQueries = await withFakeParse(async () => {
+      const response = await handleOpdsRequest(
+        new Request(`https://project.supabase.co/functions/v1/opds${query}`, {
+          headers: {
+            "x-bloom-public-url": `https://api.bloomlibrary.org/v1/opds${query}`,
+            ...headers,
+          },
+        })
+      );
+      status = response.status;
+      text = await response.text();
+    });
+    return { status, text, bookQueries };
+  } finally {
+    if (previous === undefined) Deno.env.delete("BLOOM_WORKER_SECRET");
+    else Deno.env.set("BLOOM_WORKER_SECRET", previous);
+  }
+}
+
+const fromWorker = (embargoDays: string) => ({
+  "x-bloom-worker-secret": kTestWorkerSecret,
+  [kEmbargoDaysHeader]: embargoDays,
+});
+
+// The embargo a books query applies: the newest createdAt it allows, in days before now.
+function embargoOf(query: Record<string, any>): number {
+  const where = JSON.parse(query.where);
+  const newest = Date.parse(where.createdAt.$lte.iso);
+  return Math.floor((Date.now() - newest) / (24 * 60 * 60 * 1000)) + 1;
+}
+
+Deno.test("opds - for the worker: no key, username or ref of any account, and placeholders where they go", async () => {
+  const { status, text } = await askHandler(
+    `?lang=fr&page=2&key=${encodeURIComponent(kAccountKey)}&ref=partner-tag`,
+    fromWorker("default")
+  );
+  // 200 without asking Parse about the key: the fake Parse has no apiAccount
+  // table, so a lookup would have failed the request.
+  assertEquals(status, 200);
+  for (const own of ["AcctSecret1234", "pat@example.com", "pat%40example.com", "partner-tag", "key=", "?ref=", ";ref=", "username"]) {
+    assert(!text.includes(own), `the page holds ${own}`);
+  }
+  assertStringIncludes(text, `<!-- Embargo days: ${Catalog.DefaultEmbargoDays} days -->`);
+  assertEquals(
+    linkHref(text, "self"),
+    `https://api.bloomlibrary.org/v1/opds?lang=fr&amp;page=2${kAccountParams.more}`
+  );
+  assertEquals(
+    linkHref(text, "first"),
+    `https://api.bloomlibrary.org/v1/opds?lang=fr${kAccountParams.more}`
+  );
+  assertEquals(
+    linkHref(text, "previous"),
+    `https://api.bloomlibrary.org/v1/opds?lang=fr${kAccountParams.more}`
+  );
+  // Book links (on the first page, which holds every fake book): the Bloom
+  // Library page has no query string of its own.
+  const first = await askHandler(
+    `?lang=fr&key=${encodeURIComponent(kAccountKey)}&ref=partner-tag`,
+    fromWorker("default")
+  );
+  assert(!first.text.includes("partner-tag") && !first.text.includes("AcctSecret1234"));
+  const bookPage = /href="(https:\/\/bloomlibrary\.org\/book\/[^"]*)"/.exec(first.text);
+  assert(bookPage, "no Bloom Library page link");
+  assert(bookPage[1].endsWith(kRefParam.first), bookPage[1]);
+});
+
+Deno.test("opds - for the worker: the books follow the embargo the worker sent", async () => {
+  const { text, bookQueries } = await askHandler("?lang=fr", fromWorker("0"));
+  assertStringIncludes(text, "<!-- Embargo days: 0 days -->");
+  assertEquals(embargoOf(bookQueries[0]), 0);
+  const byDefault = await askHandler("?lang=fr", fromWorker("default"));
+  assertEquals(embargoOf(byDefault.bookQueries[0]), Catalog.DefaultEmbargoDays);
+});
+
+Deno.test("opds - without the worker secret, the embargo header changes nothing", async () => {
+  const strip = (xml: string) => xml.replace(/<updated>[^<]*<\/updated>/g, "");
+  for (const secret of [undefined, "wrong-secret"]) {
+    const headers: Record<string, string> = { [kEmbargoDaysHeader]: "0" };
+    if (secret) headers["x-bloom-worker-secret"] = secret;
+    const spoofed = await askHandler("?lang=fr", headers);
+    const plain = await askHandler("?lang=fr", {});
+    assertEquals(spoofed.status, 200);
+    assertEquals(strip(spoofed.text), strip(plain.text));
+    assertStringIncludes(spoofed.text, "We are discontinuing anonymous API access soon");
+    assert(!spoofed.text.includes("{"), "a placeholder in a page not for the worker");
+    assertEquals(embargoOf(spoofed.bookQueries[0]), Catalog.DefaultEmbargoDays);
+  }
+});
+
+Deno.test("opds - without the worker secret, a key is still checked as on Azure", async () => {
+  // The fake Parse has no apiAccount table, so the lookup fails: 503.
+  const { status, text } = await askHandler(
+    `?lang=fr&key=${encodeURIComponent(kAccountKey)}`,
+    { [kEmbargoDaysHeader]: "0", "x-bloom-worker-secret": "wrong-secret" }
+  );
+  assertEquals(status, 503);
+  assertStringIncludes(text, "internal problem validating your api key");
+});

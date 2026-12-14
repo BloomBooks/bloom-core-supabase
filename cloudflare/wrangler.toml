@@ -43,6 +43,29 @@ SUPABASE_FUNCTIONS = [
 binding = "GATEWAY_CACHE"
 id = "4cb143d919be4414a5c08bf60a4f26a3"
 
+# /v1/opds keeps each answer about an API key here for 5 minutes (see
+# opds.js). This namespace is not created yet: before deploying, create it
+# (`npx wrangler kv namespace create OPDS_KEYS`) and put its id here. Until
+# then the placeholder makes the deploy fail.
+[[kv_namespaces]]
+binding = "OPDS_KEYS"
+id = "CREATE-THE-OPDS_KEYS-NAMESPACE-AND-PUT-ITS-ID-HERE"
+
+# /v1/opds: 30 feed pages a minute per account, counted by account id (see
+# opds.js). namespace_id is any number unique in the Cloudflare account;
+# Cloudflare makes the namespace on the first deploy.
+[[ratelimits]]
+name = "OPDS_RATE_LIMITER"
+namespace_id = "17460"
+simple = { limit = 30, period = 60 }
+
+# The worker secrets /v1/opds uses to look keys up in Parse, the same values
+# as the Supabase secrets of the same names, set with `npx wrangler secret put
+# <name>` (plus `--env staging` for staging):
+#   BLOOM_PARSE_CATALOG_SERVICE_PASSWORD
+#   BLOOM_PARSE_APP_ID_PROD, BLOOM_PARSE_APP_ID_DEV, BLOOM_PARSE_APP_ID_UNIT_TEST
+#     (each needed only for keys of the Parse server that src= names)
+
 # Workers logs: the gateway logs each request (service, cache hit or miss,
 # status). Traces stay off: a trace could record the provider request's URL,
 # which holds the key.
@@ -81,6 +104,16 @@ ORIGIN_HOST = "bloom-functions.azurewebsites.net"
 [[env.staging.kv_namespaces]]
 binding = "GATEWAY_CACHE"
 id = "35122210d71e41dfb97b3d849b76f1f9"
+
+[[env.staging.kv_namespaces]]
+binding = "OPDS_KEYS"
+id = "CREATE-THE-STAGING-OPDS_KEYS-NAMESPACE-AND-PUT-ITS-ID-HERE"
+
+# Its own count, apart from production's.
+[[env.staging.ratelimits]]
+name = "OPDS_RATE_LIMITER"
+namespace_id = "17461"
+simple = { limit = 30, period = 60 }
 
 [env.staging.observability]
 enabled = true

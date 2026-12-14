@@ -91,6 +91,61 @@ curl -sD - "https://staging-api.bloomlibrary.org/v1/gateway/pixabay?page=1"
 curl -sD - "https://staging-api.bloomlibrary.org/v1/gateway/nosuchservice"
 ```
 
+## opds: the key check, the per-account limit and the shared feed cache
+
+`/v1/opds` (when the environment's `SUPABASE_FUNCTIONS` lists `opds`) goes through
+[`opds.js`](opds.js) before the function. Its header comment holds the details; in short:
+
+- **Key check.** The key comes as `?key=` or as HTTP Basic credentials (`<username>:<id>`, the
+  same keys Azure accepts). The worker looks it up in Parse as the function does and keeps each
+  answer, valid or not, in the `OPDS_KEYS` KV namespace for 5 minutes, under a hash of the key,
+  so a deleted key stops working within 5 minutes. A request without a valid key gets the
+  function's own status and text: 401 without a key, 403 for a bad one, 503 when Parse can't be
+  asked (not cached). Requests without a key, which Azure still answers with an anonymous feed,
+  are refused. After the check the account is named by `<src>:<the user's objectId>`, never by
+  the key, and a key is never logged (at most its last 4 characters).
+- **Limit.** 30 feed pages a minute per account, counted by the `OPDS_RATE_LIMITER` binding;
+  over that, 429 with `Retry-After: 60`. Cloudflare counts rate limits in each of its locations
+  separately, so a client spread across locations can get somewhat more. The zone's per-IP
+  rules stay in place in front of the worker.
+- **Feed cache.** The worker asks the function for a page without the key or `ref`, sending
+  the worker secret and the account's embargo days (`X-Bloom-Opds-Embargo-Days`); the function
+  then writes placeholders where the account's key and referrer tag go, and no account
+  comment. That page is cached for 1 hour in the Workers Cache API (cache `opds-feed`) under its
+  URL (only the catalog's own parameters) plus the embargo days, so every account with that
+  embargo shares it. Each response is that page with the account's own key (only when it came
+  as `?key=`) and referrer tag filled in as it streams (`placeholderFiller` in `opds.js`, where
+  the download token will also go). Only 200s are cached. The response header `X-Bloom-Opds-Cache` says `hit`,
+  `miss` or `none` (not a GET).
+
+**Setting it up** (once per worker; staging first):
+
+1. Create a KV namespace for each worker and put its id in that worker's `OPDS_KEYS` entry in
+   `wrangler.toml`, in place of the placeholder (which makes the deploy fail until then):
+   `npx wrangler kv namespace create OPDS_KEYS` and `npx wrangler kv namespace create
+   OPDS_KEYS_STAGING`.
+2. Set the worker secrets the Parse lookup needs, the same values as the Supabase secrets of
+   the same names (`npx wrangler secret put <NAME>`, and again with `--env staging`):
+   `BLOOM_PARSE_CATALOG_SERVICE_PASSWORD`, `BLOOM_PARSE_APP_ID_PROD`, and, for keys of the dev
+   or unit-test Parse servers (`src=dev`, `src=unit-test`), `BLOOM_PARSE_APP_ID_DEV` and
+   `BLOOM_PARSE_APP_ID_UNIT_TEST`.
+3. Deploy the opds function first, then the worker. The other order would cache pages from a
+   function that ignores the embargo header and so writes anonymous pages (no ref, the default
+   embargo) for every account. The rate-limit namespaces (`namespace_id` 17460 and 17461) need
+   no setup.
+
+**Verification** (staging shown; `$KEY` is a real OPDS key):
+
+```bash
+# 401 "Please include your API key..."
+curl -s -o /dev/null -w "%{http_code}\n" "https://staging-api.bloomlibrary.org/v1/opds?lang=fr"
+# 200, X-Bloom-Opds-Cache: miss, then hit; the links carry your key
+curl -sD - "https://staging-api.bloomlibrary.org/v1/opds?lang=fr&key=$KEY" -o /dev/null
+# 200 with the same page, links without the key
+curl -sD - -u "$KEY" "https://staging-api.bloomlibrary.org/v1/opds?lang=fr" -o /dev/null
+# The 31st request in a minute: 429 with Retry-After: 60
+```
+
 ## fs: the worker carries the file bodies
 
 **Why:** Edge Function response bytes count as uncached Supabase egress. When the `fs` function
@@ -297,6 +352,7 @@ auth headers get dropped on cross-origin redirects.
 
 - [`worker.js`](worker.js) — the worker's entry point and router (ES module, no dependencies)
 - [`gateway/`](gateway/) — the gateway pipeline and one module per service
+- [`opds.js`](opds.js) — `/v1/opds`: the key check, the per-account limit and the feed cache
 - [`wrangler.toml`](wrangler.toml) — the deployment config: routes, variables, KV bindings, logs
 
 ## How they were deployed (reference)

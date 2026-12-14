@@ -30,6 +30,7 @@
  *   unavailable  anything else (unknown service, provider failure, ...)
  */
 
+import { sha256Hex } from "../sha256.js";
 import pixabay from "./pixabay.js";
 
 // The registered services, by the name in the URL.
@@ -86,14 +87,7 @@ function logRequest(service, cache, status, reason) {
 // so it can't end up in KV.
 async function cacheKeyFor(service, params) {
   const canonical = JSON.stringify([service, Object.entries(params)]);
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(canonical)
-  );
-  const hex = Array.from(new Uint8Array(digest), (b) =>
-    b.toString(16).padStart(2, "0")
-  ).join("");
-  return `${service}:${hex}`;
+  return `${service}:${await sha256Hex(canonical)}`;
 }
 
 // Reads a cached body, or null. A missing binding or a KV error is a miss:

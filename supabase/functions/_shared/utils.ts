@@ -159,6 +159,16 @@ export function checkForRequiredEnvVars(envVars: string[]): void {
   }
 }
 
+// Whether `request` came through the routing worker: it carries the
+// BLOOM_WORKER_SECRET that the worker shares with us (see
+// cloudflare/worker.js). If the secret isn't configured, nothing matches.
+export async function isFromWorker(request: Request): Promise<boolean> {
+  return await secretsMatch(
+    request.headers.get("x-bloom-worker-secret"),
+    Deno.env.get("BLOOM_WORKER_SECRET")
+  );
+}
+
 // Compares a secret a caller supplied against the expected one in constant
 // time, so response timing can't reveal how much of a guess was right. Both
 // are hashed first so the comparison doesn't depend on their lengths either.

@@ -343,13 +343,18 @@ same daily 22:30 UTC schedule — but the port changed several things:
   - edge caching of feed responses in the worker (short TTL; cache only 200s);
   - rate limiting, and/or requiring an API account for every request.
 
-  The chosen design (not built yet; the "Phase 1 plan" in the BL-17460 discussion doc): the
-  function will write each `/v1/fs` download link with a placeholder for a token, the worker
-  will cache each feed page in that form for an hour, shared by all accounts, and on each
-  response it will put in one token for the requesting account (account id, an expiry at
-  midnight UTC 7 days out, and an HMAC with a secret only the worker holds). On each download
-  the worker will check the token, count the download against that account, and let a valid
-  token past bot rule A. Thumbnail links stay unsigned.
+  The chosen design is the "Phase 1 plan" in the BL-17460 discussion doc. Its first part is
+  built (see `cloudflare/README.md`, "opds"): the worker checks each key against Parse itself
+  (answers kept in KV for 5 minutes), names the account by its user's id from then on, allows
+  30 feed pages a minute per account, and caches each feed page for an hour in the Cache API,
+  shared by every account with the same embargo. The function writes such a page, for the
+  worker only, with placeholders where the account's key and referrer tag go, and the worker
+  fills them in for each response. Still to come: the function will also write each `/v1/fs`
+  download link with a placeholder for a token, and on each response the worker will put in one
+  token for the requesting account (account id, an expiry at midnight UTC 7 days out, and an
+  HMAC with a secret only the worker holds), next to the key and tag. On each download the
+  worker will check the token, count the download against that account, and let a valid token
+  past bot rule A. Thumbnail links stay unsigned.
 - Status: **implemented, routed on staging only** (`supabase/functions/opds/`, BL-17460). XML generation,
   book filtering, and api-account gating are ported verbatim (the `entities` npm dependency
   replaced by the shared `escapeMarkup`, which leaves non-ASCII characters as UTF-8). Unlike
@@ -366,15 +371,30 @@ same daily 22:30 UTC schedule — but the port changed several things:
   told to follow `next` links. Staging leaves it unset, so paging can be tested there. Each
   function instance logs `opds: page size <n>` once, as it starts. Staging's
   `SUPABASE_FUNCTIONS` lists `opds`, so `staging-api.bloomlibrary.org/v1/opds` reaches the
-  function; production's does not, so production stays on Azure until cutover, which waits for
-  the worker's edge cache of feed pages and its per-account rate limits (the egress
-  prerequisite below), and the output diff against Azure (`lang`/`tag`/`epub`/`src` matrix)
-  still needs to run on staging.
-- Cutover steps for `opds`, in order: set `OPDS_PAGE_SIZE=100000` on the production Supabase
-  project; request a production feed once through the function, then check its logs (Supabase
-  dashboard → Edge Functions → `opds` → Logs) for `opds: page size 100000`. A log line reading
-  500 means the variable is missing or bad, and production would split feeds: stop and fix it
-  before adding `opds` to production's `SUPABASE_FUNCTIONS`.
+  function; production's does not, so production stays on Azure until cutover. The worker's
+  key check, per-account limit and shared feed cache (the egress prerequisite above) are built
+  but need their Cloudflare setup (cutover steps below), and the output diff against Azure
+  (`lang`/`tag`/`epub`/`src` matrix) still needs to run on staging. Through the worker, a
+  request without a key is refused (401), where Azure serves an anonymous feed; and the key and
+  `ref` come last in each navigation link, where Azure puts them among the other parameters.
+- Cutover steps for `opds`, in order:
+  1. Create the worker's `OPDS_KEYS` KV namespaces, one for staging and one for production
+     (`npx wrangler kv namespace create OPDS_KEYS_STAGING`, `npx wrangler kv namespace create
+     OPDS_KEYS`), and put their ids in `cloudflare/wrangler.toml` in place of the placeholders,
+     which make any deploy of the worker fail until then.
+  2. Set the worker secrets for the Parse lookup on both workers (`npx wrangler secret put
+     <NAME>`, and with `--env staging`), with the values the Supabase projects hold:
+     `BLOOM_PARSE_CATALOG_SERVICE_PASSWORD`, `BLOOM_PARSE_APP_ID_PROD`, `BLOOM_PARSE_APP_ID_DEV`,
+     `BLOOM_PARSE_APP_ID_UNIT_TEST`.
+  3. Make sure the staging function has the version that honors `X-Bloom-Opds-Embargo-Days`
+     (it deploys when its PR merges into `develop`), then deploy the staging worker, and run the
+     checks in `cloudflare/README.md` ("opds") on `staging-api.bloomlibrary.org`.
+  4. Set `OPDS_PAGE_SIZE=100000` on the production Supabase project; request a production feed
+     once through the function, then check its logs (Supabase dashboard → Edge Functions →
+     `opds` → Logs) for `opds: page size 100000`. A log line reading 500 means the variable is
+     missing or bad, and production would split feeds: stop and fix it.
+  5. With the function deployed to production, add `opds` to production's `SUPABASE_FUNCTIONS`
+     and deploy the production worker.
 
 ### Phase 5 — `stats` (read-only, adds the Postgres dependency)
 - Calls stored procedures in the analytics Postgres DB (read-only user), sometimes seeding a

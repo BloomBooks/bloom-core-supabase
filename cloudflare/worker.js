@@ -35,6 +35,10 @@
  *
  * social is special too: its page is re-served as HTML (see asSocialPage).
  *
+ * opds answers only requests with a valid API key, at most 30 feed pages a
+ * minute per account, and serves feed pages from a cache shared by all
+ * accounts (see opds.js).
+ *
  * /v1/gateway/{service} is not proxied anywhere: the worker itself calls a
  * service we hold a key for (Pixabay so far), caching results in KV. See
  * gateway/index.js.
@@ -43,6 +47,7 @@
  */
 
 import { handleGateway } from "./gateway/index.js";
+import { handleOpds } from "./opds.js";
 
 // The function names that this environment routes to Supabase: the
 // SUPABASE_FUNCTIONS array in wrangler.toml, which differs between staging and
@@ -459,7 +464,20 @@ export default {
         url.search = fs.fnSearch;
         return handleFs(url, request, headers, fs);
       }
-      const response = await proxy(url, request, headers);
+      // opds: the key check and the limit come first; the function gets the
+      // request only when both pass, with the query string handleOpds gives.
+      const forwardOpds = (search, extra) => {
+        const fnPublicUrl = new URL(publicUrl);
+        fnPublicUrl.search = url.search = search;
+        return proxy(url, request, {
+          ...supabaseHeaders(fnPublicUrl.toString(), env),
+          ...extra,
+        });
+      };
+      const response =
+        match[1] === "opds"
+          ? await handleOpds(request, env, ctx, publicUrl, forwardOpds)
+          : await proxy(url, request, headers);
       return match[1] === "social" ? asSocialPage(response) : response;
     }
 

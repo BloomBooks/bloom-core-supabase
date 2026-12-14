@@ -12,6 +12,7 @@ import {
   getThumbnailUrl,
   getUploadBaseUrl,
 } from "./fsLinks.ts";
+import { kRefFromWorker, kRefParam } from "./placeholders.ts";
 
 // This static class wraps methods for getting OPDS entry XML text for books in Bloom Library.
 // The "book: any" argument found in many of these methods contains the complete parse books table
@@ -304,7 +305,9 @@ export default class BookEntry {
       throw new Error(`Referrer tag, ${referrerTag} looks like a rel or href.`);
 
     let href = url;
-    if (referrerTag) {
+    if (referrerTag === kRefFromWorker) {
+      href += href.indexOf("?") > -1 ? kRefParam.more : kRefParam.first;
+    } else if (referrerTag) {
       // handle some future case where the href already has properties, or the current case where it doesn't.
       href += href.indexOf("?") > -1 ? "&amp;" : "?";
       href += `ref=${encodeURIComponent(referrerTag)}`;

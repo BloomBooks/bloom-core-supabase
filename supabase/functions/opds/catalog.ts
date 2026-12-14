@@ -7,6 +7,7 @@ import {
 } from "../_shared/utils.ts";
 import { DefaultApiBaseUrl } from "./fsLinks.ts";
 import { parsePageParam } from "./params.ts";
+import { kAccountParams, kRefFromWorker } from "./placeholders.ts";
 
 const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-catalog;kind=navigation"`;
 
@@ -80,6 +81,11 @@ export type CatalogParams = {
   src?: Environment; // which Parse server; undefined means the default
   // which page of an acquisition feed (1-based; undefined means the first)
   page?: number;
+  // Set when the routing worker asks, having checked the account's key
+  // itself: the page then holds placeholders where the account's key and
+  // referrer tag go (see placeholders.ts), and no account comment, and its
+  // books follow these embargo days (undefined means the default).
+  forWorker?: { embargoDays?: number };
 };
 
 export default class Catalog {
@@ -103,7 +109,7 @@ export default class Catalog {
         apiAccount
       );
 
-    const header = this.makeHeaderElements(apiAccount);
+    const header = this.makeHeaderElements(apiAccount, params);
 
     // Review: is this true? http://opds-browser-demo.herokuapp.com/ likes to have
     // the list, but the Thorium epub client gets confused by it, such that you end up seeing
@@ -132,7 +138,7 @@ export default class Catalog {
             parseServer,
             params,
             page,
-            this.getEmbargoDays(apiAccount),
+            this.getEmbargoDays(apiAccount, params),
             getApiBaseUrl(baseUrl),
             pageSize
           )
@@ -165,7 +171,7 @@ export default class Catalog {
     params: CatalogParams,
     apiAccount?: ApiAccount
   ): string {
-    const header = this.makeHeaderElements(apiAccount);
+    const header = this.makeHeaderElements(apiAccount, params);
     return `<?xml version="1.0" encoding="UTF-8"?>
             <feed  ${this.getNamespaceDeclarations()}  >
               ${header}
@@ -235,12 +241,14 @@ export default class Catalog {
     return links;
   }
 
-  private static getEmbargoDays(apiAccount?: ApiAccount): number {
-    if (!apiAccount || apiAccount.embargoDays === undefined) {
-      return Catalog.DefaultEmbargoDays;
-    }
-
-    return apiAccount.embargoDays;
+  private static getEmbargoDays(
+    apiAccount: ApiAccount | undefined,
+    params: CatalogParams
+  ): number {
+    const embargoDays = params.forWorker
+      ? params.forWorker.embargoDays
+      : apiAccount?.embargoDays;
+    return embargoDays ?? Catalog.DefaultEmbargoDays;
   }
 
   static getNamespaceDeclarations(): string {
@@ -249,24 +257,38 @@ export default class Catalog {
       : 'xmlns="http://www.w3.org/2005/Atom" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:bloom="https://bloomlibrary.org/opds" xmlns:opds="http://opds-spec.org/2010/catalog"';
   }
 
-  private static makeHeaderElements(apiAccount?: ApiAccount): string {
-    return `${this.getXmlCommentsAboutAccount(apiAccount)}
+  private static makeHeaderElements(
+    apiAccount: ApiAccount | undefined,
+    params: CatalogParams
+  ): string {
+    return `${this.getXmlCommentsAboutAccount(apiAccount, params)}
         <id>https://bloomlibrary.org</id>
         <title>Bloom Library Books</title>
         <updated>${new Date().toISOString()}</updated>
       `;
   }
 
-  private static getXmlCommentsAboutAccount(apiAccount?: ApiAccount): string {
+  private static getXmlCommentsAboutAccount(
+    apiAccount: ApiAccount | undefined,
+    params: CatalogParams
+  ): string {
+    const embargoComment = `<!-- Embargo days: ${this.getEmbargoDays(
+      apiAccount,
+      params
+    )} days -->`;
+    // A page for the worker is shared by every account with its embargo, so
+    // it names none of them.
+    if (params.forWorker) {
+      return ` ${embargoComment}`;
+    }
     if (!apiAccount) {
       return "<!-- We are discontinuing anonymous API access soon. YOU SHOULD GET A KEY FROM US ASAP -->";
-    } else {
-      return ` <!-- username: ${xmlCommentText(
-        apiAccount.user.username
-      )}  --> <!-- ReferrerTag: ${xmlCommentText(
-        apiAccount.referrerTag || "(missing)"
-      )}  -->  <!-- Embargo days: ${this.getEmbargoDays(apiAccount)} days -->`;
     }
+    return ` <!-- username: ${xmlCommentText(
+      apiAccount.user.username
+    )}  --> <!-- ReferrerTag: ${xmlCommentText(
+      apiAccount.referrerTag || "(missing)"
+    )}  -->  ${embargoComment}`;
   }
 
   // give the parameter portion of the url to use in hrefs, in a way
@@ -331,6 +353,11 @@ export default class Catalog {
       )
       .join("&amp;");
     const start = startWith === "&" ? "&amp;" : startWith;
+    if (params.forWorker) {
+      // The account's key and referrer tag go last, filled in by the worker.
+      if (r) return start + r + kAccountParams.more;
+      return startWith === "?" ? kAccountParams.first : kAccountParams.more;
+    }
     return r ? start + r : "";
   }
 
@@ -429,7 +456,7 @@ export default class Catalog {
           book,
           !!params.epub,
           params.lang || "",
-          params.ref || "",
+          params.forWorker ? kRefFromWorker : params.ref || "",
           parseServer.getEnvironment(),
           apiBaseUrl
         )
