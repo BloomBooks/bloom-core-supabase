@@ -1,27 +1,10 @@
 import BloomParseServer, { Book } from "../_shared/BloomParseServer.ts";
-import { Environment } from "../_shared/utils.ts";
+import { kBuckets } from "../_shared/buckets.ts";
 
 export interface ContentUrlParams {
   bucket: string;
   bookid: string;
   pathSegments: string[];
-}
-
-// The bucket names accepted in fs URLs, mapped to the real S3 bucket, the
-// Parse environment whose book records point into it, and whether the
-// harvester (rather than an upload) writes its files.
-const kBuckets = new Map<
-  string,
-  { s3Bucket: string; environment: Environment; harvested: boolean }
->([
-  ["upload", { s3Bucket: "BloomLibraryBooks", environment: Environment.PRODUCTION, harvested: false }],
-  ["dev-upload", { s3Bucket: "BloomLibraryBooks-Sandbox", environment: Environment.DEVELOPMENT, harvested: false }],
-  ["harvest", { s3Bucket: "bloomharvest", environment: Environment.PRODUCTION, harvested: true }],
-  ["dev-harvest", { s3Bucket: "bloomharvest-sandbox", environment: Environment.DEVELOPMENT, harvested: true }],
-]);
-
-export function isValidBucket(bucketKey: string): boolean {
-  return kBuckets.has(bucketKey);
 }
 
 export interface Content {

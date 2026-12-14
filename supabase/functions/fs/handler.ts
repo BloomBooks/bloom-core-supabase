@@ -1,8 +1,5 @@
-import BookData, {
-  Content,
-  ContentUrlParams,
-  isValidBucket,
-} from "./BookData.ts";
+import BookData, { Content, ContentUrlParams } from "./BookData.ts";
+import { kBuckets } from "../_shared/buckets.ts";
 import { getCorsHeaders, secretsMatch } from "../_shared/utils.ts";
 
 // Resolves a request for a file in a book to its S3 URL without the caller
@@ -104,7 +101,7 @@ export async function handleFsRequest(req: Request): Promise<Response> {
       pathSegments: segments.slice(2).map((seg) => decodeURIComponent(seg)),
     };
 
-    if (!isValidBucket(params.bucket)) {
+    if (!kBuckets.has(params.bucket)) {
       return respond("Bad Request: unknown bucket", {
         status: 400,
         statusText: "Bad Request",
