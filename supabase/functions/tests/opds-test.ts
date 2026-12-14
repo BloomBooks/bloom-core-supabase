@@ -363,6 +363,27 @@ testRequiringSecrets({
 });
 
 testRequiringSecrets({
+  name: "opds - live: the first page of the Tok Pisin ePUB feed is a full page of Tok Pisin ePUBs",
+  secrets: kProdParseSecrets,
+  fn: async () => {
+    // Most Tok Pisin books have no Tok Pisin ePUB, so a page of Tok Pisin
+    // books would hold few or none. Production Parse has 17 Tok Pisin ePUBs
+    // (December 2026), so a page of 5 can be full.
+    Catalog.DefaultEmbargoDays = 0;
+    const xml = await Catalog.getCatalog(
+      "https://base-url-for-unit-test/v1/opds",
+      { lang: "tpi", epub: true, minimalnavlinks: true },
+      undefined,
+      false,
+      5
+    );
+    assertEquals((xml.match(/<entry>/g) ?? []).length, 5);
+    assertEquals((xml.match(/\/epub\//g) ?? []).length, 5);
+    assertStringIncludes(xml, `rel="next"`);
+  },
+});
+
+testRequiringSecrets({
   name: "opds - live: tag query returns a bounded set of books",
   secrets: kProdParseSecrets,
   fn: async () => {
@@ -447,8 +468,42 @@ const kFakeBooks = Array.from({ length: kFakeBookCount }, (_, i) => {
   return book;
 });
 
+// Whether `book` meets the conditions in a Parse `where` on its `show` field
+// (equality, $ne, $exists, $in, and an $or of them), the way Parse's MongoDB
+// evaluates them: a null in $in matches a missing value too. Other conditions
+// are not modelled: the fake books all meet them.
+function meetsShowConditions(book: any, where: Record<string, any>): boolean {
+  return Object.entries(where).every(([key, condition]) => {
+    if (key === "$or") {
+      return condition.some((c: any) => meetsShowConditions(book, c));
+    }
+    if (!key.startsWith("show.")) return true;
+    const value = key
+      .split(".")
+      .slice(1)
+      .reduce((v: any, part) => v?.[part], book.show);
+    if (condition === null || typeof condition !== "object") {
+      return value === condition;
+    }
+    return Object.entries(condition).every(([op, operand]: [string, any]) => {
+      switch (op) {
+        case "$ne":
+          return value !== operand;
+        case "$exists":
+          return (value !== undefined) === operand;
+        case "$in":
+          return operand.includes(value ?? null);
+        default:
+          throw new Error(`the fake Parse does not know ${op}`);
+      }
+    });
+  });
+}
+
 // Stands in for Parse's books and language queries while `fn` runs, with
-// `options.books` as the books table (by default kFakeBooks). The language
+// `options.books` as the books table (by default kFakeBooks). The books query
+// keeps the books that meet its conditions on `show` (see
+// meetsShowConditions). The language
 // query finds no languages unless `options.languages` answers it instead, and
 // the books query answers after `options.booksDelayMs`, if given. Like
 // MongoDB, it sorts by the keys in `order` and breaks remaining ties in an
@@ -478,10 +533,12 @@ async function withFakeParse(
     }
     const query = JSON.parse(String(init?.body));
     bookQueries.push(query);
+    const where = JSON.parse(query.where);
     const keys = String(query.order ?? "")
       .split(",")
       .filter((k: string) => k);
     const shuffled = books
+      .filter((book) => meetsShowConditions(book, where))
       .map((book) => ({ book, tieBreak: Math.random() }))
       .sort((a, b) => a.tieBreak - b.tieBreak)
       .map((x) => x.book);
@@ -509,13 +566,16 @@ async function withFakeParse(
   return bookQueries;
 }
 
-async function getPage(params: Record<string, unknown>): Promise<string> {
+async function getPage(
+  params: Record<string, unknown>,
+  pageSize = kTestPageSize
+): Promise<string> {
   return await Catalog.getCatalog(
     "https://example.org/v1/opds",
     params as any,
     undefined,
     false,
-    kTestPageSize
+    pageSize
   );
 }
 
@@ -655,6 +715,133 @@ Deno.test("opds - paging: the root and the language list are not paged", async (
   });
   assertEquals(queries.length, 0); // no books queried
   assert(!languages.includes(`rel="next"`));
+});
+
+// --- paging of ePUB feeds: the ePUB conditions are in the Parse query ---
+
+// Fake books, one for each [show.epub, first language] pair in `shapes`, in
+// that order of title. Each book's languages are that language and "en".
+function makeEpubBooks(shapes: [unknown, string][]): any[] {
+  return shapes.map(([epub, firstLang], i) => {
+    const book = makeTestBook();
+    book.objectId = `ep${String(i).padStart(8, "0")}`;
+    book.bookInstanceId = `instance-${book.objectId}`;
+    book.title = `title ${String(i).padStart(4, "0")}`;
+    book.allTitles = undefined;
+    book.show = { ...book.show, epub };
+    book.langPointers = [firstLang, "en"].map((isoCode) => ({ isoCode }));
+    return book;
+  });
+}
+
+// The books that an ePUB feed in `lang` shows, as BookEntry decides them one
+// by one, in the feed's order.
+function booksAnEpubFeedShows(books: any[], lang: string): string[] {
+  return books
+    .filter((book) =>
+      BookEntry.getOpdsEntryForBook(book, true, lang, "").startsWith("<entry>")
+    )
+    .map((book) => book.bookInstanceId);
+}
+
+// Every page of a feed, following its next links from page 1.
+async function getAllPages(
+  params: Record<string, unknown>,
+  pageSize: number
+): Promise<string[]> {
+  const pages: string[] = [];
+  do {
+    pages.push(await getPage({ ...params, page: pages.length + 1 }, pageSize));
+  } while (linkHref(pages[pages.length - 1], "next"));
+  return pages;
+}
+
+Deno.test("opds - paging: a page of an ePUB feed holds a full page of ePUBs (lang=tpi&epub=true)", async () => {
+  // Like Tok Pisin on Bloom Library: most books in the language have no ePUB
+  // in it, so a page of the language's books would hold few or no ePUBs.
+  const shapes: [unknown, string][] = [];
+  for (let i = 0; i < 100; i++) {
+    shapes.push(
+      i % 4 === 0
+        ? [{ harvester: true, langTag: "tpi" }, "tpi"] // shown
+        : [{ harvester: true, langTag: "en" }, "tpi"] // an English ePUB
+    );
+  }
+  const books = makeEpubBooks(shapes);
+  const expected = booksAnEpubFeedShows(books, "tpi");
+  assertEquals(expected.length, 25);
+
+  let pages: string[] = [];
+  await withFakeParse(async () => {
+    pages = await getAllPages({ lang: "tpi", epub: true }, 10);
+  }, { books });
+
+  assertEquals(pages.map((xml) => entryIds(xml).length), [10, 10, 5]);
+  assertEquals(pages.flatMap(entryIds), expected);
+});
+
+Deno.test("opds - paging: an ePUB feed's query keeps every book that BookEntry shows", async () => {
+  // Each way the ePUB checks of getOpdsEntryForBook can decide, so that the
+  // query, which comes first, never loses a book the feed would show.
+  const shapes: [unknown, string][] = [
+    [{ harvester: true, langTag: "tpi" }, "en"], // shown: its ePUB is in tpi
+    [{ harvester: true, langTag: "en" }, "tpi"], // not: its ePUB is in en
+    [{ harvester: false, langTag: "tpi" }, "tpi"], // not: the harvester hid it
+    [{ harvester: false, librarian: true, langTag: "tpi" }, "tpi"], // shown: the librarian outranks the harvester
+    [{ harvester: true, librarian: false, langTag: "tpi" }, "tpi"], // not
+    [{ harvester: false, librarian: false, user: true, langTag: "tpi" }, "tpi"], // shown: the user outranks both
+    [{ harvester: true, librarian: true, user: false, langTag: "tpi" }, "tpi"], // not
+    [{ exists: false, harvester: true, user: true, langTag: "tpi" }, "tpi"], // not: there is no ePUB
+    [{ langTag: "tpi" }, "tpi"], // not: nobody has said to show it
+    [undefined, "tpi"], // not: no ePUB settings at all
+    [false, "tpi"], // not
+    [{ harvester: true }, "tpi"], // shown: no langTag, and the book's first language is tpi
+    [{ harvester: true }, "en"], // not: no langTag, and the book's first language is en
+    [{ harvester: true, langTag: "" }, "tpi"], // shown: an empty langTag counts as none
+    [{ harvester: true, langTag: null }, "tpi"], // shown: so does a null one
+    [{ harvester: true, langTag: null }, "en"], // not
+  ];
+  const books = makeEpubBooks(shapes);
+  const expected = booksAnEpubFeedShows(books, "tpi");
+  assertEquals(expected, [0, 3, 5, 11, 13, 14].map((i) => books[i].bookInstanceId));
+
+  for (const pageSize of [2, 100]) {
+    let pages: string[] = [];
+    await withFakeParse(async () => {
+      pages = await getAllPages({ lang: "tpi", epub: true }, pageSize);
+    }, { books });
+    assertEquals(pages.flatMap(entryIds), expected, `page size ${pageSize}`);
+  }
+});
+
+Deno.test("opds - paging: an ePUB feed with only a tag takes ePUBs in any language", async () => {
+  const books = makeEpubBooks([
+    [{ harvester: true, langTag: "tpi" }, "tpi"],
+    [{ harvester: true, langTag: "en" }, "tpi"],
+    [{ harvester: true }, "fr"],
+    [{ harvester: false, langTag: "en" }, "en"],
+  ]);
+  let pages: string[] = [];
+  await withFakeParse(async () => {
+    pages = await getAllPages({ tag: "list:SEL", epub: true }, 2);
+  }, { books });
+  assertEquals(
+    pages.map(entryIds),
+    [[books[0].bookInstanceId, books[1].bookInstanceId], [books[2].bookInstanceId]]
+  );
+});
+
+Deno.test("opds - paging: a feed that is not ePUB-only lists books with no ePUB to show", async () => {
+  const books = makeEpubBooks([
+    [{ harvester: false, langTag: "tpi" }, "tpi"],
+    [undefined, "tpi"],
+    [{ harvester: true, langTag: "en" }, "tpi"],
+  ]);
+  let xml = "";
+  await withFakeParse(async () => {
+    xml = await getPage({ lang: "tpi" });
+  }, { books });
+  assertEquals(entryIds(xml), books.map((book) => book.bookInstanceId));
 });
 
 Deno.test("opds - paging: parsePageParam accepts only whole numbers from 1", () => {

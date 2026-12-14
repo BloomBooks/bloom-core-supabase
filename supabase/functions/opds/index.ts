@@ -45,7 +45,7 @@ Deno.serve(async (req: Request) => {
   try {
     const body = await Catalog.getCatalog(baseUrl, params, account);
     return new Response(body, {
-      headers: { "Content-Type": "application/xml" },
+      headers: { "Content-Type": "application/xml; charset=utf-8" },
     });
   } catch (err) {
     return new Response(String(err), { status: 500 });

@@ -14,7 +14,8 @@ const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-ca
 // done in the Parse query (see BloomParseServer.getBooksForCatalog), so this
 // bounds the Parse load and the response size of one request. A page can hold
 // fewer entries than this, because BookEntry leaves out some of the books that
-// the query returns (unharvested, restricted, no ePUB in an ePUB feed...).
+// the query returns (unharvested, restricted, an ePUB with no langTag whose
+// book's first language is another...).
 // It comes from the OPDS_PAGE_SIZE environment variable, 500 when that is
 // unset. Production sets 100000, the limit of Azure's catalog query, so that no
 // feed is split and a client that does not follow "next" links sees every
@@ -414,12 +415,15 @@ export default class Catalog {
     pageSize: number
   ): Promise<{ entries: string; hasMore: boolean }> {
     // Ask for one book more than a page holds: if it comes back, there is a next page.
+    // An ePUB feed asks only for books with a suitable ePUB, so that its pages
+    // are full pages of ePUBs.
     const books = await parseServer.getBooksForCatalog(
       params.lang,
       params.tag,
       embargoDays,
       (page - 1) * pageSize,
-      pageSize + 1
+      pageSize + 1,
+      params.epub ? BookEntry.getEpubOnlyConditions(params.lang) : {}
     );
     const hasMore = books.length > pageSize;
     const entries = books

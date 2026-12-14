@@ -13,6 +13,9 @@ import {
   getUploadBaseUrl,
 } from "./fsLinks.ts";
 
+// Who can say whether to show an artifact, the first with an opinion deciding.
+const kJudges = ["user", "librarian", "harvester"];
+
 // This static class wraps methods for getting OPDS entry XML text for books in Bloom Library.
 // The "book: any" argument found in many of these methods contains the complete parse books table
 // data for one book, with uploader and langPointers fully dereferenced.
@@ -120,6 +123,36 @@ export default class BookEntry {
     return entry + `</entry>`;
   }
 
+  // Parse query conditions that pick the books an ePUB feed lists, so that the
+  // feed's paging counts only those books: the ePUB checks of
+  // getOpdsEntryForBook (shouldWeIncludeLink for the ePUB, and the ePUB's
+  // language), written as a Parse `where`. One check stays in the code only: an
+  // ePUB with no langTag gets its language from the book's languages, which a
+  // query can't do, so the query keeps every such ePUB and getOpdsEntryForBook
+  // decides. Change these together with those checks.
+  public static getEpubOnlyConditions(
+    desiredLang: string | undefined
+  ): Record<string, unknown> {
+    return {
+      "show.epub.exists": { $ne: false },
+      // the first judge with an opinion decides, as in shouldWeIncludeLink:
+      // the judge says to show it, and no judge before it has an opinion
+      $or: kJudges.map((judge, i) => ({
+        ...Object.fromEntries(
+          kJudges
+            .slice(0, i)
+            .map((earlier) => [`show.epub.${earlier}`, { $exists: false }])
+        ),
+        [`show.epub.${judge}`]: true,
+      })),
+      // the langTag is the language, or there is none: "", null or missing
+      // (in Parse's MongoDB, a null in $in matches a missing field too)
+      ...(desiredLang
+        ? { "show.epub.langTag": { $in: [desiredLang, "", null] } }
+        : {}),
+    };
+  }
+
   // The language of the book's ePUB, or undefined when nothing says.
   private static getEpubLanguage(book: any): string | undefined {
     const epubLangTag = BookEntry.getLangTagForArtifact(book, "epub");
@@ -162,7 +195,7 @@ export default class BookEntry {
     // First make sure the artifact exists
     if (book.show[artifactName].exists === false) return false;
 
-    const firstWithOpinion = ["user", "librarian", "harvester"].find(
+    const firstWithOpinion = kJudges.find(
       (judge) => book.show[artifactName][judge] !== undefined
     );
     return firstWithOpinion === undefined

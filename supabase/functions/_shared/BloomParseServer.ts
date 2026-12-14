@@ -418,13 +418,16 @@ export default class BloomParseServer {
   // every request (title, then the unique objectId), so that consecutive pages
   // neither repeat nor skip a book. The paging is done by Parse so that no
   // request loads a whole language. Further filtering may be needed, but the
-  // query's filters reduce the transfer considerably.
+  // query's filters reduce the transfer considerably. `conditions` are more
+  // query conditions that the books must meet (e.g. an ePUB feed's), on
+  // fields other than the ones this query sets.
   public async getBooksForCatalog(
     desiredLang: string | undefined,
     tag: string | undefined,
     embargoDays: number,
     skip: number,
-    limit: number
+    limit: number,
+    conditions: Record<string, unknown>
   ): Promise<any[]> {
     // One day less than the embargo, to make sure we get all books from the
     // last day (since we're using less than or equal to the truncated date).
@@ -435,6 +438,7 @@ export default class BloomParseServer {
       .split("T")[0];
 
     const where: Record<string, unknown> = {
+      ...conditions,
       inCirculation: true,
       draft: false,
       createdAt: { $lte: { __type: "Date", iso: newestDateString } },
