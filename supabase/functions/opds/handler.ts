@@ -7,7 +7,7 @@ import {
 import { getApiAccount } from "./apiAccount.ts";
 import Catalog from "./catalog.ts";
 import { readCatalogParams } from "./params.ts";
-import { kEmbargoDaysHeader } from "./placeholders.ts";
+import { kEmbargoDaysHeader, kNonceHeader, newNonce } from "./placeholders.ts";
 
 // The embargo days the routing worker sent: a whole number, or undefined for
 // "default" (the account has none of its own) or anything else.
@@ -44,7 +44,10 @@ export async function handleOpdsRequest(req: Request): Promise<Response> {
   if (workerEmbargoDays !== null && (await isFromWorker(req))) {
     params.key = undefined;
     params.ref = undefined;
-    params.forWorker = { embargoDays: readEmbargoDays(workerEmbargoDays) };
+    params.forWorker = {
+      embargoDays: readEmbargoDays(workerEmbargoDays),
+      nonce: newNonce(),
+    };
   } else if (params.key) {
     const accountResult = await getApiAccount(
       params.key,
@@ -63,9 +66,11 @@ export async function handleOpdsRequest(req: Request): Promise<Response> {
   }
   try {
     const body = await Catalog.getCatalog(baseUrl, params, account);
-    return new Response(body, {
-      headers: { "Content-Type": "application/xml" },
-    });
+    const headers: Record<string, string> = {
+      "Content-Type": "application/xml",
+    };
+    if (params.forWorker) headers[kNonceHeader] = params.forWorker.nonce;
+    return new Response(body, { headers });
   } catch (err) {
     return new Response(String(err), { status: 500 });
   }

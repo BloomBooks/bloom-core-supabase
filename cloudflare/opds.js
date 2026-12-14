@@ -358,10 +358,26 @@ async function overLimit(env, accountId) {
 // ---------------------------------------------------------------------------
 
 // The placeholders the function writes (supabase/functions/opds/
-// placeholders.ts), by name: "?" starts a query string, "&" adds to one.
-const PLACEHOLDERS = /\{([?&])(ACCOUNT|REF)\}/g;
-// The longest of them, "{&ACCOUNT}".
-const LONGEST_PLACEHOLDER = 10;
+// placeholders.ts): "{" + "?" (starts a query string) or "&" (adds to one) +
+// the name + ":" + the page's nonce + "}". The nonce, 16 hex digits new for
+// each page, comes in NONCE_HEADER; only placeholders with it are filled, so
+// text in a book can never pass for one.
+const NONCE_HEADER = "x-bloom-opds-placeholder-nonce";
+const NONCE_LENGTH = 16;
+const NONCE_PATTERN = new RegExp(`^[0-9a-f]{${NONCE_LENGTH}}$`);
+const placeholderPattern = (nonce) =>
+  new RegExp(`\\{([?&])(ACCOUNT|REF):${nonce}\\}`, "g");
+// The longest of them, "{&ACCOUNT:<nonce>}".
+const LONGEST_PLACEHOLDER = "{&ACCOUNT:}".length + NONCE_LENGTH;
+
+// The placeholder nonce of a page the function wrote, or null when there is
+// nothing to fill in: an error page, or a page from a function that predates
+// the worker's cache (the anonymous page, with nothing of any account in it).
+function pageNonce(response) {
+  if (response.status !== 200) return null;
+  const nonce = response.headers.get(NONCE_HEADER) ?? "";
+  return NONCE_PATTERN.test(nonce) ? nonce : null;
+}
 
 // What fills each placeholder in one account's copy of a page: the
 // account's parameters, or nothing when it has none. ACCOUNT (navigation
@@ -385,12 +401,14 @@ function placeholderFiller({ key, referrerTag }) {
   return (_, start, name) => fills[start + name];
 }
 
-// `body` (a stream of the page's UTF-8 bytes) made into one account's copy
-// as it streams: each placeholder filled by placeholderFiller. A production
+// `body` (a stream of the page's UTF-8 bytes, whose placeholders carry
+// `nonce`) made into one account's copy as it streams: each placeholder
+// filled by placeholderFiller. A production
 // page can hold a whole language (OPDS_PAGE_SIZE 100000), too big to hold in
 // a worker's memory several times over. Text that might be the start of a
 // placeholder split between chunks waits for the next chunk.
-export function personalizeStream(body, account) {
+export function personalizeStream(body, nonce, account) {
+  const placeholders = placeholderPattern(nonce);
   const fill = placeholderFiller(account);
   let carry = "";
   const transform = new TransformStream({
@@ -406,10 +424,10 @@ export function personalizeStream(body, account) {
         cut = open;
       }
       carry = text.slice(cut);
-      controller.enqueue(text.slice(0, cut).replace(PLACEHOLDERS, fill));
+      controller.enqueue(text.slice(0, cut).replace(placeholders, fill));
     },
     flush(controller) {
-      if (carry) controller.enqueue(carry.replace(PLACEHOLDERS, fill));
+      if (carry) controller.enqueue(carry.replace(placeholders, fill));
     },
   });
   return body
@@ -487,8 +505,14 @@ export async function handleOpds(request, env, ctx, publicUrl, forward) {
       // Errors (a failed Parse query, say) go out as the function wrote
       // them; they hold nothing of the account and are never cached.
       if (fnResponse.status !== 200) return fnResponse;
+      const nonce = pageNonce(fnResponse);
+      if (!nonce) {
+        console.error("OPDS function sent no placeholder nonce; page not cached");
+        return fnResponse;
+      }
       const headers = {
         "Cache-Control": `public, max-age=${FEED_CACHE_SECONDS}`,
+        [NONCE_HEADER]: nonce,
       };
       const type = fnResponse.headers.get("content-type");
       if (type) headers["Content-Type"] = type;
@@ -505,7 +529,8 @@ export async function handleOpds(request, env, ctx, publicUrl, forward) {
   }
   // Not a GET, or the cache didn't keep the page: straight from the function.
   page ??= await askFunction();
-  if (page.status !== 200) return page;
+  const nonce = pageNonce(page);
+  if (!nonce) return page;
 
   const headers = {
     // This copy carries the account's key and referrer tag.
@@ -517,7 +542,7 @@ export async function handleOpds(request, env, ctx, publicUrl, forward) {
   const body =
     request.method === "HEAD" || !page.body
       ? null
-      : personalizeStream(page.body, {
+      : personalizeStream(page.body, nonce, {
           key: queryKey,
           referrerTag: account.referrerTag,
         });

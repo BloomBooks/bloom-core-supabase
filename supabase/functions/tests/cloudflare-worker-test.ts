@@ -27,9 +27,11 @@ import {
   RATE_LIMIT_PER_MINUTE,
 } from "../../../cloudflare/opds.js";
 import {
-  kAccountParams,
   kEmbargoDaysHeader,
-  kRefParam,
+  kNonceHeader,
+  placeholder,
+  type PlaceholderName,
+  type PlaceholderStart,
 } from "../opds/placeholders.ts";
 
 const kSupabaseHost = "project.supabase.co";
@@ -1511,17 +1513,30 @@ const personalize = (
   page: string,
   account: { key: string | null; referrerTag: string | null }
 ): Promise<string> =>
-  new Response(personalizeStream(new Response(page).body!, account)).text();
+  new Response(
+    personalizeStream(new Response(page).body!, kNonce, account)
+  ).text();
+
+// The nonce of the fake function's pages, and their placeholders.
+const kNonce = "0123456789abcdef";
+const ph = (start: PlaceholderStart, name: PlaceholderName) =>
+  placeholder(start, name, kNonce);
+
+// Book text that looks like placeholders but lacks the page's nonce.
+const kLookalikes = `<summary>{?ACCOUNT} {&amp;REF:0000000000000000}</summary>`;
 
 // A page as the function writes it for the worker: placeholders where the
 // account's parameters go.
 const kPage =
-  `<feed><link rel="self" href="https://api.bloomlibrary.org/v1/opds?lang=fr${kAccountParams.more}"/>` +
-  `<link rel="up" href="https://api.bloomlibrary.org/v1/opds${kAccountParams.first}"/>` +
-  `<link rel="book" href="https://bloomlibrary.org/book/x${kRefParam.first}"/>` +
-  `<link rel="file" href="https://api.bloomlibrary.org/v1/fs/harvest/x/a.epub?v=1${kRefParam.more}"/></feed>`;
+  `<feed><link rel="self" href="https://api.bloomlibrary.org/v1/opds?lang=fr${ph("&", "ACCOUNT")}"/>` +
+  `<link rel="up" href="https://api.bloomlibrary.org/v1/opds${ph("?", "ACCOUNT")}"/>` +
+  kLookalikes +
+  `<link rel="book" href="https://bloomlibrary.org/book/x${ph("?", "REF")}"/>` +
+  `<link rel="file" href="https://api.bloomlibrary.org/v1/fs/harvest/x/a.epub?v=1${ph("&", "REF")}"/></feed>`;
 const xmlPage = () =>
-  new Response(kPage, { headers: { "content-type": "application/xml" } });
+  new Response(kPage, {
+    headers: { "content-type": "application/xml", [kNonceHeader]: kNonce },
+  });
 
 // A rate-limit binding in memory with the limit wrangler.toml gives it.
 class FakeRateLimiter {
@@ -1730,7 +1745,8 @@ Deno.test({
       assertStringIncludes(body, `/v1/opds?key=${key}&amp;ref=pat-partner"`);
       assertStringIncludes(body, `/book/x?ref=pat-partner"`);
       assertStringIncludes(body, `a.epub?v=1&amp;ref=pat-partner"`);
-      assert(!body.includes("{"), "a placeholder is left");
+      assert(!body.includes(kNonce), "a placeholder is left");
+      assertStringIncludes(body, kLookalikes);
       // The function was asked for the page without the key, as the worker,
       // with the account's embargo.
       assertEquals(run.fnRequests.length, 1);
@@ -1797,7 +1813,7 @@ Deno.test({
 Deno.test({
   name: "worker opds - personalizing encodes the key and tag, and leaves the rest of the page alone",
   fn: async () => {
-    const page = `<a href="x?q=1{&ACCOUNT}"/><b href="y{?REF}"/>{other}`;
+    const page = `<a href="x?q=1${ph("&", "ACCOUNT")}"/><b href="y${ph("?", "REF")}"/>{other}`;
     assertEquals(
       await personalize(page, { key: "a b@c.d:e&f", referrerTag: "t/1" }),
       `<a href="x?q=1&amp;key=a%20b%40c.d%3Ae%26f&amp;ref=t%2F1"/><b href="y?ref=t%2F1"/>{other}`
@@ -1812,7 +1828,7 @@ Deno.test({
 Deno.test({
   name: "worker opds - the worker's placeholders are the function's",
   fn: async () => {
-    const page = [kAccountParams.first, kAccountParams.more, kRefParam.first, kRefParam.more].join("|");
+    const page = [ph("?", "ACCOUNT"), ph("&", "ACCOUNT"), ph("?", "REF"), ph("&", "REF")].join("|");
     assertEquals(await personalize(page, { key: "k", referrerTag: "r" }), "?key=k&amp;ref=r|&amp;key=k&amp;ref=r|?ref=r|&amp;ref=r");
   },
 });
@@ -1909,7 +1925,7 @@ Deno.test({
   name: "worker opds - a page streams through: placeholders split across chunks are filled all the same",
   fn: async () => {
     const account = { key: "pat@example.com:Ab1", referrerTag: "t" };
-    const page = `<a href="x{?ACCOUNT}"/>{not}é<b href="y?q=1{&REF}"/>{&ACCOUNT}`;
+    const page = `<a href="x${ph("?", "ACCOUNT")}"/>{not}é<b href="y?q=1${ph("&", "REF")}"/>${ph("&", "ACCOUNT")}`;
     const expected =
       `<a href="x?key=pat%40example.com%3AAb1&amp;ref=t"/>{not}é` +
       `<b href="y?q=1&amp;ref=t"/>&amp;key=pat%40example.com%3AAb1&amp;ref=t`;
@@ -1928,7 +1944,7 @@ Deno.test({
             controller.close();
           },
         });
-        const text = await new Response(personalizeStream(stream, account)).text();
+        const text = await new Response(personalizeStream(stream, kNonce, account)).text();
         assertEquals(text, expected, `cut ${cut}, size ${size}`);
       }
     }
@@ -2131,5 +2147,22 @@ Deno.test({
       assertEquals(run.caches.entries.size, 0);
       assert(run.logs.some((line) => line.includes("OPDS feed cache write failed")));
     });
+  },
+});
+
+Deno.test({
+  name: "worker opds - a page without a placeholder nonce is passed on as it is and not cached",
+  fn: async () => {
+    const anonymousPage = "<feed>anonymous</feed>";
+    await withOpds(
+      async (run) => {
+        const response = await run.get(`/v1/opds?lang=fr&key=${kKey}`);
+        assertEquals(response.status, 200);
+        assertEquals(await response.text(), anonymousPage);
+        assertEquals(run.caches.entries.size, 0);
+      },
+      {},
+      () => new Response(anonymousPage, { headers: { "content-type": "application/xml" } })
+    );
   },
 });

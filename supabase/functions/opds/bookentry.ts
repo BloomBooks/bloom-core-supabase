@@ -12,7 +12,11 @@ import {
   getThumbnailUrl,
   getUploadBaseUrl,
 } from "./fsLinks.ts";
-import { kRefFromWorker, kRefParam } from "./placeholders.ts";
+import { placeholder } from "./placeholders.ts";
+
+// What a book's links carry for analytics: the account's referrer tag, or, in
+// a page for the routing worker, a placeholder for it with the page's nonce.
+export type LinkReferrer = string | { placeholderNonce: string };
 
 // This static class wraps methods for getting OPDS entry XML text for books in Bloom Library.
 // The "book: any" argument found in many of these methods contains the complete parse books table
@@ -29,7 +33,7 @@ export default class BookEntry {
     book: any,
     epubOnly: boolean,
     desiredLang: string,
-    referrerTag: string,
+    referrerTag: LinkReferrer,
     env?: Environment,
     apiBaseUrl: string = DefaultApiBaseUrl
   ): string {
@@ -180,7 +184,7 @@ export default class BookEntry {
 
   private static getLinkElements(
     book: any,
-    referrerTag: string,
+    referrerTag: LinkReferrer,
     env: Environment | undefined,
     apiBaseUrl: string
   ): string {
@@ -297,19 +301,20 @@ export default class BookEntry {
     title: string,
     url: string,
     mimeType: string,
-    referrerTag: string,
+    referrerTag: LinkReferrer,
     specialRel?: string,
     langTag?: string
   ): string {
-    if (referrerTag && referrerTag.startsWith("http"))
+    if (typeof referrerTag === "string" && referrerTag.startsWith("http"))
       throw new Error(`Referrer tag, ${referrerTag} looks like a rel or href.`);
 
     let href = url;
-    if (referrerTag === kRefFromWorker) {
-      href += href.indexOf("?") > -1 ? kRefParam.more : kRefParam.first;
+    // handle some future case where the href already has properties, or the current case where it doesn't.
+    const hasQuery = href.includes("?");
+    if (typeof referrerTag === "object") {
+      href += placeholder(hasQuery ? "&" : "?", "REF", referrerTag.placeholderNonce);
     } else if (referrerTag) {
-      // handle some future case where the href already has properties, or the current case where it doesn't.
-      href += href.indexOf("?") > -1 ? "&amp;" : "?";
+      href += hasQuery ? "&amp;" : "?";
       href += `ref=${encodeURIComponent(referrerTag)}`;
     }
 

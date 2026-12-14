@@ -7,7 +7,7 @@ import {
 } from "../_shared/utils.ts";
 import { DefaultApiBaseUrl } from "./fsLinks.ts";
 import { parsePageParam } from "./params.ts";
-import { kAccountParams, kRefFromWorker } from "./placeholders.ts";
+import { placeholder, type PlaceholderStart } from "./placeholders.ts";
 
 const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-catalog;kind=navigation"`;
 
@@ -82,10 +82,11 @@ export type CatalogParams = {
   // which page of an acquisition feed (1-based; undefined means the first)
   page?: number;
   // Set when the routing worker asks, having checked the account's key
-  // itself: the page then holds placeholders where the account's key and
-  // referrer tag go (see placeholders.ts), and no account comment, and its
-  // books follow these embargo days (undefined means the default).
-  forWorker?: { embargoDays?: number };
+  // itself: the page then holds placeholders with this nonce where the
+  // account's key and referrer tag go (see placeholders.ts), and no account
+  // comment, and its books follow these embargo days (undefined means the
+  // default).
+  forWorker?: { embargoDays?: number; nonce: string };
 };
 
 export default class Catalog {
@@ -216,7 +217,12 @@ export default class Catalog {
       // TODO: is this "start" really supposed to point to the same url as we're on (less the page)? Shouldn't it point to some notion of the root?
       `<link  rel="start" href="${firstPageUrl}" ${kOpdsNavigationTypeAttribute}/>` +
       // TODO is this "up" really always to the root? My guess is that's true only if you have only two levels?
-      `<link rel="up" href="${baseUrl}" ${kOpdsNavigationTypeAttribute}/>`
+      // (For the worker, it carries the account's key like the other links:
+      // the worker refuses a request without one.)
+      `<link rel="up" href="${baseUrl}${this.accountPlaceholder(
+        params,
+        "?"
+      )}" ${kOpdsNavigationTypeAttribute}/>`
     );
   }
 
@@ -353,12 +359,20 @@ export default class Catalog {
       )
       .join("&amp;");
     const start = startWith === "&" ? "&amp;" : startWith;
-    if (params.forWorker) {
-      // The account's key and referrer tag go last, filled in by the worker.
-      if (r) return start + r + kAccountParams.more;
-      return startWith === "?" ? kAccountParams.first : kAccountParams.more;
-    }
-    return r ? start + r : "";
+    const query = r ? start + r : "";
+    // For the worker, the account's key and referrer tag go last.
+    return query + this.accountPlaceholder(params, r ? "&" : startWith);
+  }
+
+  // Where the worker fills in the account's key and referrer tag, or "" when
+  // the page isn't for the worker.
+  private static accountPlaceholder(
+    params: CatalogParams,
+    start: PlaceholderStart
+  ): string {
+    return params.forWorker
+      ? placeholder(start, "ACCOUNT", params.forWorker.nonce)
+      : "";
   }
 
   // Get all the language links for the given type of catalog and desired language.
@@ -456,7 +470,9 @@ export default class Catalog {
           book,
           !!params.epub,
           params.lang || "",
-          params.forWorker ? kRefFromWorker : params.ref || "",
+          params.forWorker
+            ? { placeholderNonce: params.forWorker.nonce }
+            : params.ref || "",
           parseServer.getEnvironment(),
           apiBaseUrl
         )

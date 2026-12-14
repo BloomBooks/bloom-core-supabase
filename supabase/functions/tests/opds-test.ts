@@ -919,9 +919,10 @@ Deno.test("opds - the page size comes from OPDS_PAGE_SIZE, 500 when it is unset 
 
 import { handleOpdsRequest } from "../opds/handler.ts";
 import {
-  kAccountParams,
   kEmbargoDaysHeader,
-  kRefParam,
+  kNonceHeader,
+  placeholder,
+  type PlaceholderStart,
 } from "../opds/placeholders.ts";
 
 const kTestWorkerSecret = "opds-test-worker-secret";
@@ -929,15 +930,22 @@ const kAccountKey = "pat@example.com:AcctSecret1234";
 
 // Answers `query` with the handler while BLOOM_WORKER_SECRET is set and a
 // fake Parse serves the books; `headers` are the request's. Returns the
-// response's status and text, and the books queries Parse got.
+// response's status, text and placeholder nonce (null when it sent none), and
+// the books queries Parse got.
 async function askHandler(
   query: string,
   headers: Record<string, string>
-): Promise<{ status: number; text: string; bookQueries: Record<string, any>[] }> {
+): Promise<{
+  status: number;
+  text: string;
+  nonce: string | null;
+  bookQueries: Record<string, any>[];
+}> {
   const previous = Deno.env.get("BLOOM_WORKER_SECRET");
   Deno.env.set("BLOOM_WORKER_SECRET", kTestWorkerSecret);
   let status = 0;
   let text = "";
+  let nonce: string | null = null;
   try {
     const bookQueries = await withFakeParse(async () => {
       const response = await handleOpdsRequest(
@@ -950,8 +958,9 @@ async function askHandler(
       );
       status = response.status;
       text = await response.text();
+      nonce = response.headers.get(kNonceHeader);
     });
-    return { status, text, bookQueries };
+    return { status, text, nonce, bookQueries };
   } finally {
     if (previous === undefined) Deno.env.delete("BLOOM_WORKER_SECRET");
     else Deno.env.set("BLOOM_WORKER_SECRET", previous);
@@ -971,10 +980,12 @@ function embargoOf(query: Record<string, any>): number {
 }
 
 Deno.test("opds - for the worker: no key, username or ref of any account, and placeholders where they go", async () => {
-  const { status, text } = await askHandler(
+  const { status, text, nonce } = await askHandler(
     `?lang=fr&page=2&key=${encodeURIComponent(kAccountKey)}&ref=partner-tag`,
     fromWorker("default")
   );
+  assert(nonce && /^[0-9a-f]{16}$/.test(nonce), `nonce ${nonce}`);
+  const account = (start: PlaceholderStart) => placeholder(start, "ACCOUNT", nonce);
   // 200 without asking Parse about the key: the fake Parse has no apiAccount
   // table, so a lookup would have failed the request.
   assertEquals(status, 200);
@@ -984,16 +995,18 @@ Deno.test("opds - for the worker: no key, username or ref of any account, and pl
   assertStringIncludes(text, `<!-- Embargo days: ${Catalog.DefaultEmbargoDays} days -->`);
   assertEquals(
     linkHref(text, "self"),
-    `https://api.bloomlibrary.org/v1/opds?lang=fr&amp;page=2${kAccountParams.more}`
+    `https://api.bloomlibrary.org/v1/opds?lang=fr&amp;page=2${account("&")}`
   );
   assertEquals(
     linkHref(text, "first"),
-    `https://api.bloomlibrary.org/v1/opds?lang=fr${kAccountParams.more}`
+    `https://api.bloomlibrary.org/v1/opds?lang=fr${account("&")}`
   );
   assertEquals(
     linkHref(text, "previous"),
-    `https://api.bloomlibrary.org/v1/opds?lang=fr${kAccountParams.more}`
+    `https://api.bloomlibrary.org/v1/opds?lang=fr${account("&")}`
   );
+  // The up link too: through the worker, a link without the key is refused.
+  assertEquals(linkHref(text, "up"), `https://api.bloomlibrary.org/v1/opds${account("?")}`);
   // Book links (on the first page, which holds every fake book): the Bloom
   // Library page has no query string of its own.
   const first = await askHandler(
@@ -1003,7 +1016,9 @@ Deno.test("opds - for the worker: no key, username or ref of any account, and pl
   assert(!first.text.includes("partner-tag") && !first.text.includes("AcctSecret1234"));
   const bookPage = /href="(https:\/\/bloomlibrary\.org\/book\/[^"]*)"/.exec(first.text);
   assert(bookPage, "no Bloom Library page link");
-  assert(bookPage[1].endsWith(kRefParam.first), bookPage[1]);
+  assert(bookPage[1].endsWith(placeholder("?", "REF", first.nonce!)), bookPage[1]);
+  // Each page has a nonce of its own.
+  assert(first.nonce !== nonce);
 });
 
 Deno.test("opds - for the worker: the books follow the embargo the worker sent", async () => {
@@ -1024,7 +1039,8 @@ Deno.test("opds - without the worker secret, the embargo header changes nothing"
     assertEquals(spoofed.status, 200);
     assertEquals(strip(spoofed.text), strip(plain.text));
     assertStringIncludes(spoofed.text, "We are discontinuing anonymous API access soon");
-    assert(!spoofed.text.includes("{"), "a placeholder in a page not for the worker");
+    assert(!spoofed.text.includes("ACCOUNT:"), "a placeholder in a page not for the worker");
+    assertEquals(spoofed.nonce, null);
     assertEquals(embargoOf(spoofed.bookQueries[0]), Catalog.DefaultEmbargoDays);
   }
 });
