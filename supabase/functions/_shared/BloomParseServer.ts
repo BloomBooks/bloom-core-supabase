@@ -1,3 +1,9 @@
+import {
+  getAllContentfulCollectionFiltersForUser,
+  IContentfulCollectionFilter,
+  kAllBooksFilter,
+  validateContentfulEnvironmentVariables,
+} from "./contentful.ts";
 import { Environment } from "./utils.ts";
 import { uploadS3BucketFor } from "./buckets.ts";
 
@@ -7,6 +13,9 @@ export type User = {
   username: string;
   sessionToken: string;
 };
+
+// A Parse ACL: keys are user ids, "*" or "role:<name>".
+export type ParseACL = Record<string, { read?: boolean; write?: boolean }>;
 
 export type Book = {
   objectId: string;
@@ -19,7 +28,7 @@ export type Book = {
   updateSource: string;
   uploadPendingTimestamp: number;
   inCirculation: boolean;
-  ACL: Record<string, any>;
+  ACL: ParseACL;
   harvestState: string;
   // Parse dates. Absent on records that never got that far (e.g. a book
   // that was never harvested).
@@ -255,8 +264,8 @@ export default class BloomParseServer {
 
   // This function logs in to the parse server using a hard-coded user name ("api-super-user").
   // That account has a parse server "role" which is allowed to modify all book records.
-  // We use it when a user has permission to upload a book by being a collection editor
-  // (as opposed to being the book uploader).
+  // We use it when a user has permission to change a book but the book record's ACL doesn't let
+  // them (see loginAsApiSuperUserIfNeeded).
   private async loginAsApiSuperUser(): Promise<string> {
     let password;
     switch (this.environment) {
@@ -271,8 +280,15 @@ export default class BloomParseServer {
   }
 
   // Be sure you've already checked that the user has permissions to perform the operation on this book.
+  // Returns undefined when the book's ACL lets the user write it with their own session, which is
+  // the normal case for the uploader. Otherwise logs in as the super user. That is for two cases:
+  // - The expected one: a collection editor changing a book that someone else uploaded.
+  // - A fallback for a broken book record: its uploader has no write entry in its ACL. This
+  //   should not happen, because upload-finish always gives the uploader one, but without the
+  //   fallback the uploader could never change the book again. A re-upload through upload-finish
+  //   then repairs the ACL.
   public async loginAsApiSuperUserIfNeeded(userInfo: User, bookInfo: Book) {
-    if (!BloomParseServer.isUploader(userInfo, bookInfo)) {
+    if (bookInfo.ACL?.[userInfo.objectId]?.write !== true) {
       return await this.loginAsApiSuperUser();
     }
     return undefined;
@@ -310,6 +326,111 @@ export default class BloomParseServer {
     if (!userInfo?.objectId) return false;
 
     return bookInfo.uploader.objectId === userInfo.objectId;
+  }
+
+  public static bookMatchesAtLeastOneFilter(
+    bookInfo: Book,
+    filters: IContentfulCollectionFilter[]
+  ): boolean {
+    if (filters.includes(kAllBooksFilter)) return true;
+
+    // In theory, we could write more generic code to handle more (or all potential) use cases.
+    // (And basically duplicate much of the logic in BloomLibrary2's LibraryQueryHooks.ts.)
+    // But we expect the collections we list super-users for will always be defined using one of these two
+    // filters (tag or brandingProjectName).
+    // If we put a super-user on some other collection it will fail immediately and be easy to debug.
+    // Another advantage of this approach is that by just doing these two simple checks, we avoid
+    // another parse query because we're just taking a simple look at the information we already have
+    // in the bookInfo object.
+    for (let i = 0; i < filters.length; i++) {
+      const filter = filters[i] as Record<string, string>;
+      // By far, the most common filters are {tag: "bookshelf:someBookshelf"} or {tag: "list:someList"}
+      const tag = filter["tag"];
+      if (tag) {
+        if (bookInfo.tags && bookInfo.tags.includes(tag)) {
+          return true;
+        } else {
+          continue; // We didn't match the given tag, so we don't match the filter.
+        }
+      }
+      const brandingProjectName = filter["brandingProjectName"];
+      if (brandingProjectName) {
+        if (
+          bookInfo.brandingProjectName &&
+          bookInfo.brandingProjectName === brandingProjectName
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Check if user has permission to modify the book
+  // either due to being the uploader or having collection editor permission.
+  public static async isUploaderOrCollectionEditor(
+    userInfo: User,
+    bookInfo: Book
+  ) {
+    if (!bookInfo?.uploader) return false;
+
+    if (this.isUploader(userInfo, bookInfo)) return true;
+
+    if (!validateContentfulEnvironmentVariables()) {
+      // This will result in a 500 error, which is appropriate.
+      throw Error("Contentful environment variables are not set");
+    }
+
+    const filters = await getAllContentfulCollectionFiltersForUser(
+      userInfo.email
+    );
+
+    return BloomParseServer.bookMatchesAtLeastOneFilter(bookInfo, [...filters]);
+  }
+
+  public async isModerator(userInfo: User): Promise<boolean> {
+    const url = new URL(`${this.getParseUrlBase()}/roles`);
+    url.searchParams.append(
+      "where",
+      JSON.stringify({
+        name: "moderator",
+        users: {
+          __type: "Pointer",
+          className: "_User",
+          objectId: userInfo.objectId,
+        },
+      })
+    );
+    const response = await fetch(url.toString(), {
+      headers: {
+        "X-Parse-Application-Id": this.getParseAppId(),
+      },
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to check moderator role: ${response.statusText}`);
+    }
+    const data = await response.json();
+    return data?.results?.length > 0;
+  }
+
+  public static isValidDatabaseId(databaseId: string): boolean {
+    // Check that it's a valid database ID; 10-character alphanumeric string
+    return /^[0-9a-z]{10}$/i.test(databaseId);
+  }
+
+  public async getMinDesktopVersion(): Promise<string> {
+    const response = await fetch(this.getParseTableUrl("version"), {
+      headers: {
+        "X-Parse-Application-Id": this.getParseAppId(),
+      },
+    });
+    if (!response.ok) {
+      throw new Error(
+        `Failed to get min desktop version: ${response.statusText}`
+      );
+    }
+    const data = await response.json();
+    return data.results[0].minDesktopVersion;
   }
 
   public async getLanguages() {
@@ -609,7 +730,12 @@ export default class BloomParseServer {
     );
 
     if (!response.ok) {
-      throw new Error(`Failed to delete book record: ${response.statusText}`);
+      // carry the HTTP status so callers can distinguish a 404 (already deleted)
+      const error = new Error(
+        `Failed to delete book record: ${response.statusText}`
+      ) as Error & { status: number };
+      error.status = response.status;
+      throw error;
     }
 
     return await response.json();
