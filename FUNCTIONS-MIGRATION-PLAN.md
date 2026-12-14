@@ -350,7 +350,7 @@ same daily 22:30 UTC schedule — but the port changed several things:
   midnight UTC 7 days out, and an HMAC with a secret only the worker holds). On each download
   the worker will check the token, count the download against that account, and let a valid
   token past bot rule A. Thumbnail links stay unsigned.
-- Status: **implemented, not routed** (`supabase/functions/opds/`, BL-17460). XML generation,
+- Status: **implemented, routed on staging only** (`supabase/functions/opds/`, BL-17460). XML generation,
   book filtering, and api-account gating are ported verbatim (the `entities` npm dependency
   replaced by the shared `escapeMarkup`, which leaves non-ASCII characters as UTF-8). Unlike
   Azure, an unknown `src=` gets a 400 instead of silently meaning production, and four Azure
@@ -364,8 +364,9 @@ same daily 22:30 UTC schedule — but the port changed several things:
   limit of Azure's catalog query, so that no feed is split and a client that does not follow
   `next` links sees no change; it will be unset, giving 500, once the api key holders have been
   told to follow `next` links. Staging leaves it unset, so paging can be tested there. Each
-  function instance logs `opds: page size <n>` once, as it starts. Neither
-  wrangler environment lists `opds` in `SUPABASE_FUNCTIONS` yet: production cutover waits for
+  function instance logs `opds: page size <n>` once, as it starts. Staging's
+  `SUPABASE_FUNCTIONS` lists `opds`, so `staging-api.bloomlibrary.org/v1/opds` reaches the
+  function; production's does not, so production stays on Azure until cutover, which waits for
   the worker's edge cache of feed pages and its per-account rate limits (the egress
   prerequisite below), and the output diff against Azure (`lang`/`tag`/`epub`/`src` matrix)
   still needs to run on staging.
@@ -611,7 +612,7 @@ replaced the 302 Redirect Rules (Phase 0.5).
 | Hostname / path | Mechanism | Destination | Notes |
 | --- | --- | --- | --- |
 | `api.bloomlibrary.org/v1/*` | Worker `bloom-api-router` — server-side **proxy** | the functions in production's `SUPABASE_FUNCTIONS` (`fs`, `social`) → `sekpsuviwfhzzznzrdgx.supabase.co` (prod Supabase); everything else falls through to the zone origin (Azure) | each worker's list is in [`cloudflare/wrangler.toml`](cloudflare/wrangler.toml); path rewritten `/v1/<fn>` → `/functions/v1/<fn>` in [`cloudflare/worker.js`](cloudflare/worker.js); for `fs` the worker follows the function's 302 and streams the file from S3 itself |
-| `staging-api.bloomlibrary.org/v1/*` | Worker `bloom-api-router-staging` — **proxy** | the functions in staging's `SUPABASE_FUNCTIONS` (`fs`, `social`, `subscriptionInfo`) → `mwatyhkxsprxgnkcbalq.supabase.co` (staging Supabase); everything else → Azure via `ORIGIN_HOST` | same script as production |
+| `staging-api.bloomlibrary.org/v1/*` | Worker `bloom-api-router-staging` — **proxy** | the functions in staging's `SUPABASE_FUNCTIONS` (`fs`, `social`, `subscriptionInfo`, `opds`) → `mwatyhkxsprxgnkcbalq.supabase.co` (staging Supabase); everything else → Azure via `ORIGIN_HOST` | same script as production |
 | `/v1/gateway/*` on both hosts above | answered by the Worker itself | the provider each service module names (Pixabay so far), with a key the worker holds | never reaches Supabase or Azure; see "The gateway" in `cloudflare/README.md` |
 | *(disabled)* Redirect Rules `supabase edge functions` / `... - staging` | **302** on `/v1/fs/*` | prod / staging Supabase | disabled 2026-07-10; kept in the dashboard for instant rollback |
 | `api.bloomlibrary.org/*` (rest) | proxied DNS record | `bloom-functions.azurewebsites.net` (Azure Functions app) | Azure `Request-Context` header visible in responses; the Worker's fall-through relies on this record |
