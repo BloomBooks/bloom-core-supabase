@@ -783,3 +783,67 @@ Deno.test("opds - fs links: none for an unknown bucket, a missing baseUrl, or an
     `https://api.bloomlibrary.org/v1/fs/upload/${kTestBookId}/thumbnail-256.png?version=${unharvested.updatedAt}`
   );
 });
+
+// --- feeds that Azure got wrong ---
+
+import { xmlCommentText } from "../opds/catalog.ts";
+
+Deno.test("opds - an ePUB feed with no language takes any ePUB, and one with a language only its own", () => {
+  // the fixture's ePUB language is its first langPointer, fil
+  const included = (lang: string) =>
+    BookEntry.getOpdsEntryForBook(makeTestBook(), true, lang, "").startsWith("<entry>");
+  assert(included(""), "a tag feed (no lang) should list the book's ePUB");
+  assert(included("fil"));
+  assert(!included("en"));
+});
+
+Deno.test("opds - the account comments hold no '--', which XML comments forbid", async () => {
+  const account = {
+    user: { username: "pat--x@example.com" },
+    referrerTag: undefined,
+    embargoDays: 0,
+  } as any;
+  const xml = await Catalog.getCatalog("https://example.org", {} as any, account, true);
+  const comments = [...xml.matchAll(/<!--([\s\S]*?)-->/g)].map((m) => m[1]);
+  assert(comments.length >= 3, `found ${comments.length} comments`);
+  for (const text of comments) {
+    assert(!text.includes("--"), `comment contains "--": ${text}`);
+    assert(!text.endsWith("-"), `comment ends with "-": ${text}`);
+  }
+  assertStringIncludes(xml, "ReferrerTag: (missing)");
+  assertEquals(xmlCommentText("a---b--c-d"), "a-b-c-d");
+});
+
+Deno.test("opds - language facets escape the language's name and code", async () => {
+  let xml = "";
+  await withFakeParse(
+    async () => {
+      xml = await getPage({ organizeby: "language" });
+    },
+    {
+      languages: () =>
+        Response.json({
+          results: [
+            { objectId: "l1", isoCode: "x&y", name: 'English & "French"', usageCount: 5 },
+          ],
+        }),
+    }
+  );
+  assertStringIncludes(xml, 'title="English &amp; &quot;French&quot;"');
+  assertStringIncludes(xml, 'iso="x&amp;y"');
+  assertStringIncludes(xml, "?lang=x%26y");
+});
+
+Deno.test("opds - the root's 'All books' link drops the ePUB filter", async () => {
+  const xml = await makeCatalog({ epub: true });
+  const subsection = (title: string) => {
+    const match = new RegExp(
+      `<title>${title}</title>[\\s\\S]*?<link rel="subsection" href="([^"]*)"`
+    ).exec(xml);
+    return match ? match[1] : "";
+  };
+  assertStringIncludes(subsection("ePUB books organized by language"), "epub=true");
+  const allBooks = subsection("All books organized by language");
+  assertStringIncludes(allBooks, "organizeby=language");
+  assert(!allBooks.includes("epub="), allBooks);
+});

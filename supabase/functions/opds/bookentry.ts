@@ -67,9 +67,9 @@ export default class BookEntry {
         // If the ePUB artifact shouldn't be shown, don't generate a book entry for an ePUB catalog.
         return "<!-- omitting a book because of artifact settings -->";
       }
-      if (!BookEntry.isEpubInDesiredLanguage(book, desiredLang)) {
-        // If the ePUB appears not to be in the desired language, don't generate a book entry for
-        // an ePUB catalog.
+      if (desiredLang && !BookEntry.isEpubInDesiredLanguage(book, desiredLang)) {
+        // If a language was asked for and the ePUB appears not to be in it, don't generate a
+        // book entry for an ePUB catalog. A feed with no language (a tag feed) takes any ePUB.
         return "<!-- omitting a book because of language requested vs. language available -->";
       }
     }

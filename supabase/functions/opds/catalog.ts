@@ -1,6 +1,10 @@
 import BookEntry from "./bookentry.ts";
 import BloomParseServer, { ApiAccount } from "../_shared/BloomParseServer.ts";
-import { DefaultEnvironment, Environment } from "../_shared/utils.ts";
+import {
+  DefaultEnvironment,
+  Environment,
+  escapeMarkup,
+} from "../_shared/utils.ts";
 import { DefaultApiBaseUrl } from "./fsLinks.ts";
 
 const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-catalog;kind=navigation"`;
@@ -145,7 +149,7 @@ export default class Catalog {
                 baseUrl
               )}
               ${this.makeNavigationEntry(
-                { ...params, organizeby: "language" },
+                { ...params, epub: false, organizeby: "language" },
                 "All books organized by language",
                 baseUrl
               )}
@@ -230,11 +234,11 @@ export default class Catalog {
     if (!apiAccount) {
       return "<!-- We are discontinuing anonymous API access soon. YOU SHOULD GET A KEY FROM US ASAP -->";
     } else {
-      return ` <!-- username: ${
+      return ` <!-- username: ${xmlCommentText(
         apiAccount.user.username
-      }  --> <!-- ReferrerTag: ${
-        apiAccount.referrerTag ? apiAccount.referrerTag : "--missing--"
-      }  -->  <!-- Embargo days: ${this.getEmbargoDays(apiAccount)} days -->`;
+      )}  --> <!-- ReferrerTag: ${xmlCommentText(
+        apiAccount.referrerTag || "(missing)"
+      )}  -->  <!-- Embargo days: ${this.getEmbargoDays(apiAccount)} days -->`;
     }
   }
 
@@ -355,12 +359,14 @@ export default class Catalog {
         // provide. Books can be excluded for a number of reasons (wrong format, not harvested, etc).
         // We *are* providing this data as "atMost", largely because it is good for unit tests and debugging.
         (lang) => `<link rel="http://opds-spec.org/facet"
-                      iso="${lang.isoCode}"
+                      iso="${escapeMarkup(lang.isoCode)}"
                       href="${
-                        baseUrl + ("?lang=" + lang.isoCode) + otherParams
+                        baseUrl +
+                        ("?lang=" + encodeURIComponent(lang.isoCode)) +
+                        otherParams
                       }"
                       atMost="${lang.usageCount}"
-                      title="${lang.name}"
+                      title="${escapeMarkup(lang.name)}"
                       opds:facetGroup="Languages"
                       ${
                         // activeFacet should be set only if true according to the OPDS standard
@@ -405,6 +411,11 @@ export default class Catalog {
       .join("");
     return { entries, hasMore };
   }
+}
+
+// Text that is safe inside an XML comment, which may not contain "--".
+export function xmlCommentText(value: string): string {
+  return value.replace(/-{2,}/g, "-");
 }
 
 // I've never achieved the magic of xpaths with namespaces, so, to my shame, the unit test just uses this to turn them off.
