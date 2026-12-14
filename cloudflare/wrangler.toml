@@ -80,7 +80,8 @@ SUPABASE_FUNCTIONS = [
 # The Azure Functions app (the DNS target of api.bloomlibrary.org). Needed on
 # staging so non-fs paths on staging-api.bloomlibrary.org reach Azure.
 ORIGIN_HOST = "bloom-functions.azurewebsites.net"
-# Staging requires a login now, so 6.5 builds can be tested against it.
+# Staging requires a login now, so the login step can be checked there (with
+# curl; Bloom itself always calls the production gateway) before production.
 GATEWAY_REQUIRE_LOGIN = "true"
 
 # Not inherited from the top level: staging has its own namespace.
