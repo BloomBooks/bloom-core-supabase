@@ -1007,6 +1007,14 @@ Deno.test("opds - for the worker: no key, username or ref of any account, and pl
   );
   // The up link too: through the worker, a link without the key is refused.
   assertEquals(linkHref(text, "up"), `https://api.bloomlibrary.org/v1/opds${account("?")}`);
+  // A key belongs to one src's database, so the up link keeps a src that
+  // isn't the default; the worker would check the key against prod without it.
+  const dev = await askHandler(`?lang=fr&src=dev`, fromWorker("default"));
+  assertEquals(dev.status, 200);
+  assertEquals(
+    linkHref(dev.text, "up"),
+    `https://api.bloomlibrary.org/v1/opds?src=dev${placeholder("&", "ACCOUNT", dev.nonce!)}`
+  );
   // Book links (on the first page, which holds every fake book): the Bloom
   // Library page has no query string of its own.
   const first = await askHandler(

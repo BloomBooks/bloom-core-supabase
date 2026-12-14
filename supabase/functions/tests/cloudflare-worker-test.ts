@@ -1834,12 +1834,13 @@ Deno.test({
 });
 
 Deno.test({
-  name: "worker opds - without a key: the function's 401, and neither Parse nor the function is asked",
+  name: "worker opds - without a key: the function's 401 with a Basic challenge, and neither Parse nor the function is asked",
   fn: async () => {
     for (const path of ["/v1/opds?lang=fr", "/v1/opds?lang=fr&key=%20"]) {
       await withOpds(async (run) => {
         const response = await run.get(path);
         assertEquals(response.status, 401, path);
+        assertStringIncludes(response.headers.get("www-authenticate") ?? "", "Basic realm=", path);
         assert((await response.text()).startsWith("Please include your API key."));
         assertEquals(run.fnRequests.length, 0);
         assertEquals(run.parseCalls.length, 0);

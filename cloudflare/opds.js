@@ -84,6 +84,9 @@ const DEFAULT_SRC = "prod";
 // The texts the opds function answers with (apiAccount.ts and params.ts).
 const MISSING_KEY_TEXT =
   "Please include your API key. Example: https://api.bloomlibrary.org/v1/catalog?key=pat@example.com:1a2b3d4. For key information, please write to admin@bloomlibrary.org";
+// Sent with the 401, so that a reader app that waits to be challenged asks
+// for the key as a username and password.
+const BASIC_CHALLENGE = 'Basic realm="Bloom Library OPDS", charset="UTF-8"';
 const MALFORMED_KEY_TEXT = "Keys are of the form pat@example.com:1a2b3d4";
 const REFUSAL_TEXTS = {
   notFound: (objectId) => `Did not find apiAccount for '${objectId}'.`,
@@ -285,7 +288,11 @@ async function checkKey(request, url, env, ctx) {
   }
   const found = readKey(request, url);
   if (!found) {
-    return { response: textResponse(MISSING_KEY_TEXT, 401) };
+    return {
+      response: textResponse(MISSING_KEY_TEXT, 401, {
+        "WWW-Authenticate": BASIC_CHALLENGE,
+      }),
+    };
   }
   const parts = splitKey(found.key);
   if (!parts) {

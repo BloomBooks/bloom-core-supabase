@@ -7,7 +7,7 @@ import {
 } from "../_shared/utils.ts";
 import { DefaultApiBaseUrl } from "./fsLinks.ts";
 import { parsePageParam } from "./params.ts";
-import { placeholder, type PlaceholderStart } from "./placeholders.ts";
+import { placeholder } from "./placeholders.ts";
 
 const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-catalog;kind=navigation"`;
 
@@ -217,12 +217,17 @@ export default class Catalog {
       // TODO: is this "start" really supposed to point to the same url as we're on (less the page)? Shouldn't it point to some notion of the root?
       `<link  rel="start" href="${firstPageUrl}" ${kOpdsNavigationTypeAttribute}/>` +
       // TODO is this "up" really always to the root? My guess is that's true only if you have only two levels?
-      // (For the worker, it carries the account's key like the other links:
-      // the worker refuses a request without one.)
-      `<link rel="up" href="${baseUrl}${this.accountPlaceholder(
-        params,
-        "?"
-      )}" ${kOpdsNavigationTypeAttribute}/>`
+      // (For the worker, it carries the account's key like the other links,
+      // since the worker refuses a request without one, and the src the key
+      // belongs to.)
+      `<link rel="up" href="${baseUrl}${
+        params.forWorker
+          ? this.GetParamsForHref(
+              { src: params.src, forWorker: params.forWorker },
+              "?"
+            )
+          : ""
+      }" ${kOpdsNavigationTypeAttribute}/>`
     );
   }
 
@@ -360,19 +365,11 @@ export default class Catalog {
       .join("&amp;");
     const start = startWith === "&" ? "&amp;" : startWith;
     const query = r ? start + r : "";
+    if (!params.forWorker) return query;
     // For the worker, the account's key and referrer tag go last.
-    return query + this.accountPlaceholder(params, r ? "&" : startWith);
-  }
-
-  // Where the worker fills in the account's key and referrer tag, or "" when
-  // the page isn't for the worker.
-  private static accountPlaceholder(
-    params: CatalogParams,
-    start: PlaceholderStart
-  ): string {
-    return params.forWorker
-      ? placeholder(start, "ACCOUNT", params.forWorker.nonce)
-      : "";
+    return (
+      query + placeholder(r ? "&" : startWith, "ACCOUNT", params.forWorker.nonce)
+    );
   }
 
   // Get all the language links for the given type of catalog and desired language.
