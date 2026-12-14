@@ -4,6 +4,24 @@ import { DefaultEnvironment, Environment } from "../_shared/utils.ts";
 
 const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-catalog;kind=navigation"`;
 
+// The most books (Parse records) on one page of an acquisition feed. Paging is
+// done in the Parse query (see BloomParseServer.getBooksForCatalog), so this
+// bounds the Parse load and the response size of one request. A page can hold
+// fewer entries than this, because BookEntry leaves out some of the books that
+// the query returns (unharvested, restricted, no ePUB in an ePUB feed...).
+// Partners consume these feeds, so tell them before making this smaller.
+export const OPDS_PAGE_SIZE = 500;
+
+// Reads the `page` query parameter: a whole number from 1 up, or undefined
+// when the value is anything else.
+export function parsePageParam(value: string | null): number | undefined {
+  if (value === null || !/^\d+$/.test(value.trim())) {
+    return undefined;
+  }
+  const page = Number(value.trim());
+  return Number.isSafeInteger(page) && page >= 1 ? page : undefined;
+}
+
 // NB: The OPDS catalogs from Global Digital Library and StoryWeaver both give both ePUB and pdf links,
 // with sometimes only one or the other.  They also both provide links to two image files, one marked as
 // a thumbnail.
@@ -32,6 +50,8 @@ export type CatalogParams = {
   // And possibly we wouldn't require an apiAccount key, if we ever implement rate-limiting by IP address.
   epub?: boolean; // only show epubs  (and ideally, languages) with epubs
   src?: "dev" | "prod";
+  // which page of an acquisition feed (1-based; undefined means the first)
+  page?: number;
 };
 
 export default class Catalog {
@@ -55,7 +75,11 @@ export default class Catalog {
 
     // if there are no filters (language or type of artifact), return our root navigation choices
     if (!params.lang && !params.organizeby && !params.tag)
-      return Catalog.makeRootXml(baseUrl, params, apiAccount);
+      return Catalog.makeRootXml(
+        baseUrl,
+        { ...params, page: undefined }, // the root is not paged
+        apiAccount
+      );
 
     // Review: is this true? http://opds-browser-demo.herokuapp.com/ likes to have
     // the list, but the Thorium epub client gets confused by it, such that you end up seeing
@@ -74,14 +98,18 @@ export default class Catalog {
         : await Catalog.getLanguageLinks(parseServer, params, baseUrl);
 
     let bookEntries = "";
+    let pagingLinks = "";
     // bookEntries will be null at the root, when they haven't selected a language yet (or if the unit tests don't want us to run the server query)
     if (!skipServerElementsForFastTesting && (params.lang || params.tag)) {
-      bookEntries = await Catalog.getEntries(
+      const page = await Catalog.getEntries(
         parseServer,
         params,
         this.getEmbargoDays(apiAccount),
         apiBaseUrl
       );
+      bookEntries = page.entries;
+      // Paging links are not navigation, so minimalnavlinks keeps them.
+      pagingLinks = this.makePagingLinks(params, baseUrl, page.hasMore);
     }
 
     return `<?xml version="1.0" encoding="UTF-8"?>
@@ -92,6 +120,7 @@ export default class Catalog {
                     ? ""
                     : this.makeOPDSDirectionLinks(params, baseUrl)
                 }
+                ${pagingLinks}
                 ${languageLinks}
                 ${bookEntries}
               </feed>`;
@@ -141,14 +170,37 @@ export default class Catalog {
     baseUrl: string
   ): string {
     const selfUrl: string = baseUrl + this.GetParamsForHref(params, "?");
+    const firstPageUrl: string =
+      baseUrl + this.GetParamsForHref(params, "?", ["page"]);
 
     return (
       `<link rel="self" href="${selfUrl}" ${kOpdsNavigationTypeAttribute}/>` +
-      // TODO: is this "start" really supposed to point to the same url as we're on? Shouldn't it point to some notion of the root?
-      `<link  rel="start" href="${selfUrl}" ${kOpdsNavigationTypeAttribute}/>` +
+      // TODO: is this "start" really supposed to point to the same url as we're on (less the page)? Shouldn't it point to some notion of the root?
+      `<link  rel="start" href="${firstPageUrl}" ${kOpdsNavigationTypeAttribute}/>` +
       // TODO is this "up" really always to the root? My guess is that's true only if you have only two levels?
       `<link rel="up" href="${baseUrl}" ${kOpdsNavigationTypeAttribute}/>`
     );
+  }
+
+  // The RFC 5005 paging links of an acquisition feed: "first" always,
+  // "previous" after the first page, "next" when more books remain. Each
+  // carries the feed's other parameters and the type of the feed's self link.
+  private static makePagingLinks(
+    params: CatalogParams,
+    baseUrl: string,
+    hasMore: boolean
+  ): string {
+    const page = params.page ?? 1;
+    const hrefForPage = (n: number) =>
+      baseUrl + this.GetParamsForHref({ ...params, page: n }, "?");
+    let links = `<link rel="first" href="${hrefForPage(1)}" ${kOpdsNavigationTypeAttribute}/>`;
+    if (page > 1) {
+      links += `<link rel="previous" href="${hrefForPage(page - 1)}" ${kOpdsNavigationTypeAttribute}/>`;
+    }
+    if (hasMore) {
+      links += `<link rel="next" href="${hrefForPage(page + 1)}" ${kOpdsNavigationTypeAttribute}/>`;
+    }
+    return links;
   }
 
   private static getEmbargoDays(apiAccount?: ApiAccount): number {
@@ -198,6 +250,10 @@ export default class Catalog {
         default: undefined,
       },
       {
+        name: "tag",
+        default: undefined,
+      },
+      {
         name: "src",
         default: DefaultEnvironment,
       },
@@ -222,6 +278,10 @@ export default class Catalog {
         // skip navigation links if they aren't needed
         name: "minimalnavlinks",
         default: undefined,
+      },
+      {
+        name: "page",
+        default: 1,
       },
     ];
     const r = paramSpecs
@@ -296,7 +356,13 @@ export default class Catalog {
                       href="${
                         baseUrl +
                         ("?lang=" + lang.isoCode) +
-                        this.GetParamsForHref(params, "&", ["lang"])
+                        // a facet starts a different feed at its first page;
+                        // it also drops the tag, as it always has
+                        this.GetParamsForHref(params, "&", [
+                          "lang",
+                          "tag",
+                          "page",
+                        ])
                       }"
                       atMost="${lang.usageCount}"
                       title="${lang.name}"
@@ -318,13 +384,19 @@ export default class Catalog {
     params: CatalogParams,
     embargoDays: number,
     apiBaseUrl: string
-  ): Promise<string> {
+  ): Promise<{ entries: string; hasMore: boolean }> {
+    const page = params.page ?? 1;
+    // Ask for one book more than a page holds: if it comes back, there is a next page.
     const books = await parseServer.getBooksForCatalog(
       params.lang,
       params.tag,
-      embargoDays
+      embargoDays,
+      (page - 1) * OPDS_PAGE_SIZE,
+      OPDS_PAGE_SIZE + 1
     );
-    return books
+    const hasMore = books.length > OPDS_PAGE_SIZE;
+    const entries = books
+      .slice(0, OPDS_PAGE_SIZE)
       .map((book) =>
         BookEntry.getOpdsEntryForBook(
           book,
@@ -336,6 +408,7 @@ export default class Catalog {
         )
       )
       .join("");
+    return { entries, hasMore };
   }
 }
 

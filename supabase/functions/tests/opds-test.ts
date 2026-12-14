@@ -398,3 +398,232 @@ testRequiringSecrets({
     assertEquals(answer.account!.referrerTag, "unit-test-account");
   },
 });
+
+// --- paging (offline: a fake Parse server answers the catalog's queries) ---
+
+import { OPDS_PAGE_SIZE, parsePageParam } from "../opds/catalog.ts";
+
+// Enough books for two full pages and a partial third. Titles repeat (every
+// tenth book shares one), so an order by title alone would leave ties.
+const kFakeBookCount = OPDS_PAGE_SIZE * 2 + 7;
+const kFakeBooks = Array.from({ length: kFakeBookCount }, (_, i) => {
+  const book = makeTestBook();
+  // objectIds that do not sort the same way as the books were made
+  book.objectId = `id${String((i * 7919) % 100000).padStart(5, "0")}`;
+  book.bookInstanceId = `instance-${book.objectId}`;
+  book.title = `title ${String(i % (kFakeBookCount / 10)).padStart(4, "0")}`;
+  book.allTitles = undefined;
+  return book;
+});
+
+// Stands in for Parse's books and language queries while `fn` runs. Like
+// MongoDB, it sorts by the keys in `order` and breaks remaining ties in an
+// arbitrary order that differs from one query to the next, so a page order
+// that is not unique shows up as repeated or missing books. Returns the URLs
+// of the books queries it answered.
+async function withFakeParse(
+  fn: () => Promise<void>
+): Promise<URL[]> {
+  const bookQueries: URL[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = ((input: string | URL | Request) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.pathname.endsWith("/classes/language")) {
+      return Promise.resolve(Response.json({ results: [] }));
+    }
+    if (!url.pathname.endsWith("/classes/books")) {
+      throw new Error(`unexpected fetch in a paging test: ${url}`);
+    }
+    bookQueries.push(url);
+    const keys = (url.searchParams.get("order") ?? "")
+      .split(",")
+      .filter((k) => k);
+    const shuffled = kFakeBooks
+      .map((book) => ({ book, tieBreak: Math.random() }))
+      .sort((a, b) => a.tieBreak - b.tieBreak)
+      .map((x) => x.book);
+    const sorted = shuffled.sort((a, b) => {
+      for (const key of keys) {
+        if (a[key] < b[key]) return -1;
+        if (a[key] > b[key]) return 1;
+      }
+      return 0;
+    });
+    const skip = Number(url.searchParams.get("skip") ?? 0);
+    const limit = Number(url.searchParams.get("limit") ?? 100);
+    return Promise.resolve(
+      Response.json({ results: sorted.slice(skip, skip + limit) })
+    );
+  }) as typeof fetch;
+  try {
+    await fn();
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  return bookQueries;
+}
+
+async function getPage(params: Record<string, unknown>): Promise<string> {
+  return await Catalog.getCatalog(
+    "https://example.org/v1/opds",
+    params as any
+  );
+}
+
+function entryIds(xml: string): string[] {
+  return [...xml.matchAll(/<id>(instance-[^<]*)<\/id>/g)].map((m) => m[1]);
+}
+
+function linkHref(xml: string, rel: string): string | undefined {
+  const match = new RegExp(`<link rel="${rel}" href="([^"]*)"`).exec(xml);
+  return match ? match[1] : undefined;
+}
+
+Deno.test("opds - paging: pages hold at most OPDS_PAGE_SIZE books, in order, each book once", async () => {
+  const pages: string[] = [];
+  const queries = await withFakeParse(async () => {
+    for (let page = 1; page <= 3; page++) {
+      pages.push(await getPage({ lang: "en", page }));
+    }
+  });
+
+  assertEquals(
+    pages.map((xml) => entryIds(xml).length),
+    [OPDS_PAGE_SIZE, OPDS_PAGE_SIZE, 7]
+  );
+  // Page 2 starts where page 1 ended, and the pages together are every
+  // book exactly once, in title-then-objectId order.
+  const expected = [...kFakeBooks]
+    .sort((a, b) =>
+      a.title === b.title
+        ? a.objectId < b.objectId ? -1 : 1
+        : a.title < b.title ? -1 : 1
+    )
+    .map((book) => book.bookInstanceId);
+  assertEquals(pages.flatMap(entryIds), expected);
+
+  // The paging is done in the Parse query, never by loading every book.
+  assertEquals(
+    queries.map((q) => [
+      q.searchParams.get("skip"),
+      q.searchParams.get("limit"),
+      q.searchParams.get("order"),
+    ]),
+    [1, 2, 3].map((page) => [
+      String((page - 1) * OPDS_PAGE_SIZE),
+      String(OPDS_PAGE_SIZE + 1),
+      "title,objectId",
+    ])
+  );
+});
+
+Deno.test("opds - paging: next only while more remain, previous after the first page", async () => {
+  let page1 = "", page2 = "", page3 = "", page4 = "";
+  await withFakeParse(async () => {
+    page1 = await getPage({ lang: "en" }); // no page param means page 1
+    page2 = await getPage({ lang: "en", page: 2 });
+    page3 = await getPage({ lang: "en", page: 3 });
+    page4 = await getPage({ lang: "en", page: 4 }); // past the end
+  });
+  const base = "https://example.org/v1/opds?lang=en";
+
+  assertEquals(linkHref(page1, "first"), base);
+  assertEquals(linkHref(page1, "previous"), undefined);
+  assertEquals(linkHref(page1, "next"), `${base}&amp;page=2`);
+
+  assertEquals(linkHref(page2, "first"), base);
+  assertEquals(linkHref(page2, "previous"), base);
+  assertEquals(linkHref(page2, "next"), `${base}&amp;page=3`);
+
+  // the last page has no next
+  assertEquals(linkHref(page3, "previous"), `${base}&amp;page=2`);
+  assertEquals(linkHref(page3, "next"), undefined);
+
+  assertEquals(entryIds(page4).length, 0);
+  assertEquals(linkHref(page4, "next"), undefined);
+  assertEquals(linkHref(page4, "previous"), `${base}&amp;page=3`);
+});
+
+Deno.test("opds - paging: a feed that fits on one page has no next or previous", async () => {
+  const realLength = kFakeBooks.length;
+  const removed = kFakeBooks.splice(OPDS_PAGE_SIZE); // exactly one full page
+  let xml = "";
+  try {
+    await withFakeParse(async () => {
+      xml = await getPage({ lang: "en" });
+    });
+  } finally {
+    kFakeBooks.push(...removed);
+  }
+  assertEquals(kFakeBooks.length, realLength);
+  assertEquals(entryIds(xml).length, OPDS_PAGE_SIZE);
+  assertEquals(linkHref(xml, "next"), undefined);
+  assertEquals(linkHref(xml, "previous"), undefined);
+  assertEquals(linkHref(xml, "first"), "https://example.org/v1/opds?lang=en");
+});
+
+Deno.test("opds - paging: links carry every other parameter and the self link's type", async () => {
+  let xml = "";
+  await withFakeParse(async () => {
+    xml = await getPage({
+      lang: "fr",
+      tag: "list:SEL",
+      src: "dev",
+      epub: false, // the default, so it is left out like on the self link
+      organizeby: "language",
+      key: "pat@example.com:123abcd",
+      ref: "partner tag",
+      page: 2,
+    });
+  });
+  const params =
+    "lang=fr&amp;tag=list%3ASEL&amp;src=dev&amp;organizeby=language" +
+    "&amp;key=pat%40example.com%3A123abcd&amp;ref=partner%20tag";
+  const base = `https://example.org/v1/opds?${params}`;
+  assertEquals(linkHref(xml, "self"), `${base}&amp;page=2`);
+  assertEquals(linkHref(xml, "first"), base);
+  assertEquals(linkHref(xml, "previous"), base);
+  assertEquals(linkHref(xml, "next"), `${base}&amp;page=3`);
+
+  const selfType = /<link rel="self" href="[^"]*" (type="[^"]*")/.exec(xml)![1];
+  for (const rel of ["first", "previous", "next"]) {
+    assertStringIncludes(
+      xml,
+      `<link rel="${rel}" href="${linkHref(xml, rel)}" ${selfType}/>`
+    );
+  }
+});
+
+Deno.test("opds - paging: minimalnavlinks keeps the paging links", async () => {
+  let xml = "";
+  await withFakeParse(async () => {
+    xml = await getPage({ tag: "list:SEL", minimalnavlinks: true });
+  });
+  assertEquals(linkHref(xml, "self"), undefined);
+  assertEquals(
+    linkHref(xml, "next"),
+    "https://example.org/v1/opds?tag=list%3ASEL&amp;minimalnavlinks=true&amp;page=2"
+  );
+});
+
+Deno.test("opds - paging: the root and the language list are not paged", async () => {
+  const root = await makeCatalog({ page: 3 });
+  assert(!root.includes("page="));
+  assert(!root.includes(`rel="next"`));
+
+  let languages = "";
+  const queries = await withFakeParse(async () => {
+    languages = await getPage({ organizeby: "language", page: 2 });
+  });
+  assertEquals(queries.length, 0); // no books queried
+  assert(!languages.includes(`rel="next"`));
+});
+
+Deno.test("opds - paging: parsePageParam accepts only whole numbers from 1", () => {
+  assertEquals(parsePageParam("1"), 1);
+  assertEquals(parsePageParam(" 12 "), 12);
+  assertEquals(parsePageParam(null), undefined);
+  for (const bad of ["", "0", "-1", "1.5", "two", "1e3", "99999999999999999999"]) {
+    assertEquals(parsePageParam(bad), undefined, `"${bad}"`);
+  }
+});

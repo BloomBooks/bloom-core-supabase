@@ -534,12 +534,18 @@ export default class BloomParseServer {
     return await this.createLanguage(langJson);
   }
 
-  // Get all the books in circulation that fit the current parameters.
-  // Further filtering may be needed, but those two filters should reduce the transfer considerably.
+  // Get one page of the books in circulation that fit the current parameters:
+  // the `limit` books after the first `skip`, in an order that is the same on
+  // every request (title, then the unique objectId), so that consecutive pages
+  // neither repeat nor skip a book. The paging is done by Parse so that no
+  // request loads a whole language. Further filtering may be needed, but the
+  // query's filters reduce the transfer considerably.
   public async getBooksForCatalog(
     desiredLang: string | undefined,
     tag: string | undefined,
-    embargoDays: number
+    embargoDays: number,
+    skip: number,
+    limit: number
   ): Promise<any[]> {
     let newestDate, newestDateString;
     try {
@@ -570,9 +576,9 @@ export default class BloomParseServer {
     }
 
     const url = new URL(this.getParseTableUrl("books"));
-    // ENHANCE: if we want partial pages like GDL, use limit and skip (with function params to achieve this)
-    url.searchParams.append("limit", "100000");
-    url.searchParams.append("order", "title");
+    url.searchParams.append("limit", String(limit));
+    url.searchParams.append("skip", String(skip));
+    url.searchParams.append("order", "title,objectId");
     url.searchParams.append("include", "uploader,langPointers");
     url.searchParams.append("where", JSON.stringify(where));
 

@@ -5,7 +5,7 @@ import {
   parseBooleanQueryParam,
 } from "../_shared/utils.ts";
 import { getApiAccount } from "./apiAccount.ts";
-import Catalog, { CatalogParams } from "./catalog.ts";
+import Catalog, { CatalogParams, parsePageParam } from "./catalog.ts";
 
 // Generates an OPDS 1.2 catalog (XML) of Bloom Library books.
 // See https://specs.opds.io/opds-1.2.html for the OPDS catalog standard.
@@ -35,6 +35,17 @@ Deno.serve(async (req: Request) => {
     params.minimalnavlinks = parseBooleanQueryParam(
       publicUrl.searchParams.get("minimalnavlinks")
     );
+  }
+
+  if (publicUrl.searchParams.has("page")) {
+    const page = parsePageParam(publicUrl.searchParams.get("page"));
+    if (page === undefined) {
+      return new Response(
+        "page must be a whole number from 1 up (the first page is 1)",
+        { status: 400 }
+      );
+    }
+    params.page = page;
   }
 
   let account: ApiAccount | undefined;
