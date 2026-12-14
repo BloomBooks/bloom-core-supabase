@@ -98,31 +98,33 @@ export default class Catalog {
     // bandwidth involved in these links by using the `minimalnavlinks=true` parameter.
     // The language links and the book entries come from separate Parse
     // queries, which run at the same time.
-    const languageLinksPromise =
-      // skip if we are already zoomed in on one language AND they don't want extra links
-      ((params.tag || params.lang) && params.minimalnavlinks) ||
-      // unit testing
-      skipServerElementsForFastTesting
-        ? Promise.resolve("")
-        : Catalog.getLanguageLinks(parseServer, params, baseUrl);
-
-    let bookEntries = "";
-    let pagingLinks = "";
+    const page = params.page ?? 1;
+    const wantLanguageLinks =
+      // not for unit testing, nor if we are already zoomed in on one language AND they don't want extra links
+      !skipServerElementsForFastTesting &&
+      !((params.tag || params.lang) && params.minimalnavlinks);
     // there are no book entries until they have chosen a language or tag (or if the unit tests don't want us to run the server query)
-    if (!skipServerElementsForFastTesting && (params.lang || params.tag)) {
-      const page = params.page ?? 1;
-      const { entries, hasMore } = await Catalog.getEntries(
-        parseServer,
-        params,
-        page,
-        this.getEmbargoDays(apiAccount),
-        getApiBaseUrl(baseUrl)
-      );
-      bookEntries = entries;
-      // Paging links are not navigation, so minimalnavlinks keeps them.
-      pagingLinks = this.makePagingLinks(params, page, baseUrl, hasMore);
-    }
-    const languageLinks = await languageLinksPromise;
+    const wantBooks =
+      !skipServerElementsForFastTesting && !!(params.lang || params.tag);
+    const [languageLinks, bookPage] = await Promise.all([
+      wantLanguageLinks
+        ? Catalog.getLanguageLinks(parseServer, params, baseUrl)
+        : "",
+      wantBooks
+        ? Catalog.getEntries(
+            parseServer,
+            params,
+            page,
+            this.getEmbargoDays(apiAccount),
+            getApiBaseUrl(baseUrl)
+          )
+        : undefined,
+    ]);
+    const bookEntries = bookPage?.entries ?? "";
+    // Paging links are not navigation, so minimalnavlinks keeps them.
+    const pagingLinks = bookPage
+      ? this.makePagingLinks(params, page, baseUrl, bookPage.hasMore)
+      : "";
 
     return `<?xml version="1.0" encoding="UTF-8"?>
               <feed  ${this.getNamespaceDeclarations()}  >

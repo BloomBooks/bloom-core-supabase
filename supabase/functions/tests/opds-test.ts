@@ -1,4 +1,9 @@
-import { assert, assertEquals, assertStringIncludes } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import Catalog, { setNeglectXmlNamespaces } from "../opds/catalog.ts";
 import BookEntry, {
   getLevelText,
@@ -421,21 +426,30 @@ const kFakeBooks = Array.from({ length: kFakeBookCount }, (_, i) => {
 });
 
 // Stands in for Parse's books and language queries while `fn` runs, with
-// `books` as the books table (by default kFakeBooks). Like
+// `options.books` as the books table (by default kFakeBooks). The language
+// query finds no languages unless `options.languages` answers it instead, and
+// the books query answers after `options.booksDelayMs`, if given. Like
 // MongoDB, it sorts by the keys in `order` and breaks remaining ties in an
 // arbitrary order that differs from one query to the next, so a page order
 // that is not unique shows up as repeated or missing books. Returns the
 // parameters of the books queries it answered (Parse's POST-as-GET body).
 async function withFakeParse(
   fn: () => Promise<void>,
-  books: any[] = kFakeBooks
+  options: {
+    books?: any[];
+    languages?: () => Response;
+    booksDelayMs?: number;
+  } = {}
 ): Promise<Record<string, any>[]> {
+  const books = options.books ?? kFakeBooks;
   const bookQueries: Record<string, any>[] = [];
   const realFetch = globalThis.fetch;
   globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.pathname.endsWith("/classes/language")) {
-      return Promise.resolve(Response.json({ results: [] }));
+      return Promise.resolve(
+        options.languages?.() ?? Response.json({ results: [] })
+      );
     }
     if (!url.pathname.endsWith("/classes/books")) {
       throw new Error(`unexpected fetch in a paging test: ${url}`);
@@ -458,9 +472,12 @@ async function withFakeParse(
     });
     const skip = Number(query.skip ?? 0);
     const limit = Number(query.limit ?? 100);
-    return Promise.resolve(
-      Response.json({ results: sorted.slice(skip, skip + limit) })
-    );
+    const response = Response.json({ results: sorted.slice(skip, skip + limit) });
+    return options.booksDelayMs === undefined
+      ? Promise.resolve(response)
+      : new Promise((resolve) =>
+          setTimeout(() => resolve(response), options.booksDelayMs)
+        );
   }) as typeof fetch;
   try {
     await fn();
@@ -551,7 +568,7 @@ Deno.test("opds - paging: a feed that fits on one page has no next or previous",
   let xml = "";
   await withFakeParse(async () => {
     xml = await getPage({ lang: "en" });
-  }, kFakeBooks.slice(0, OPDS_PAGE_SIZE)); // exactly one full page
+  }, { books: kFakeBooks.slice(0, OPDS_PAGE_SIZE) }); // exactly one full page
   assertEquals(entryIds(xml).length, OPDS_PAGE_SIZE);
   assertEquals(linkHref(xml, "next"), undefined);
   assertEquals(linkHref(xml, "previous"), undefined);
@@ -636,4 +653,17 @@ Deno.test("opds - fs links are based on the feed URL up to /v1, else on the publ
   assertEquals(getApiBaseUrl("http://localhost:8000/opds"), "https://api.bloomlibrary.org/v1");
   // "v1" inside another segment is not the API version
   assertEquals(getApiBaseUrl("https://hostv1.example.org/opds"), "https://api.bloomlibrary.org/v1");
+});
+
+Deno.test("opds - a failed Parse query fails the request even while the other query is still running", async () => {
+  await withFakeParse(
+    async () => {
+      await assertRejects(() => getPage({ lang: "en" }), Error, "languages");
+    },
+    {
+      languages: () => new Response("down", { status: 503 }),
+      // the books query answers only after the language query has failed
+      booksDelayMs: 50,
+    }
+  );
 });
