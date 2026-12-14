@@ -67,7 +67,7 @@ export default class BookEntry {
         // If the ePUB artifact shouldn't be shown, don't generate a book entry for an ePUB catalog.
         return "<!-- omitting a book because of artifact settings -->";
       }
-      if (desiredLang && !BookEntry.isEpubInDesiredLanguage(book, desiredLang)) {
+      if (desiredLang && BookEntry.getEpubLanguage(book) !== desiredLang) {
         // If a language was asked for and the ePUB appears not to be in it, don't generate a
         // book entry for an ePUB catalog. A feed with no language (a tag feed) takes any ePUB.
         return "<!-- omitting a book because of language requested vs. language available -->";
@@ -120,17 +120,15 @@ export default class BookEntry {
     return entry + `</entry>`;
   }
 
-  private static isEpubInDesiredLanguage(
-    book: any,
-    desiredLang: string
-  ): boolean {
+  // The language of the book's ePUB, or undefined when nothing says.
+  private static getEpubLanguage(book: any): string | undefined {
     const epubLangTag = BookEntry.getLangTagForArtifact(book, "epub");
     if (!epubLangTag) {
       console.warn(
         `WARNING: did not find langTag for the "${book.title}" ePUB!`
       );
     } else {
-      return epubLangTag === desiredLang;
+      return epubLangTag;
     }
 
     // assume the first language in langPointers is the language of the ePUB: this may well be wrong
@@ -141,16 +139,16 @@ export default class BookEntry {
           `WARNING: assuming book.langPointers[0] (${book.langPointers[0].isoCode}) is the language for the "${book.title}" ePUB!`
         );
       }
-      return desiredLang == book.langPointers[0].isoCode;
+      return book.langPointers[0].isoCode;
     } else if (book.languages && book.languages.length > 0) {
       if (book.languages.length > 1) {
         console.warn(
           `WARNING: assuming book.languages[0] (${book.languages[0]}) is the language for the "${book.title}" ePUB!`
         );
       }
-      return desiredLang == book.languages[0];
+      return book.languages[0];
     }
-    return false;
+    return undefined;
   }
 
   private static shouldWeIncludeLink(
@@ -330,7 +328,11 @@ export default class BookEntry {
     desiredLang: string
   ): string {
     if (epubOnly) {
-      return makeDCElementOrEmpty("language", desiredLang);
+      // a feed with no language (a tag feed) gives each ePUB's own language
+      return makeDCElementOrEmpty(
+        "language",
+        desiredLang || BookEntry.getEpubLanguage(book) || ""
+      );
     } else {
       if (book.langPointers && book.langPointers.length > 0) {
         // The Dublin Core standard prefers the ISO 639 code for the language, although

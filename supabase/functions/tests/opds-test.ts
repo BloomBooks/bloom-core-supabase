@@ -798,6 +798,19 @@ Deno.test("opds - an ePUB feed with no language takes any ePUB, and one with a l
   assert(!included("en"));
 });
 
+Deno.test("opds - an ePUB entry names the ePUB's language, also in a feed with no language", () => {
+  const language = (lang: string, epubLangTag?: string) => {
+    const book = makeTestBook();
+    if (epubLangTag) book.show.epub.langTag = epubLangTag;
+    const xml = BookEntry.getOpdsEntryForBook(book, true, lang, "");
+    return [...xml.matchAll(/<(?:dcterms:)?language>([^<]*)<\/(?:dcterms:)?language>/g)].map((m) => m[1]);
+  };
+  // the fixture's ePUB has no language tag, so its first langPointer (fil) stands in
+  assertEquals(language(""), ["fil"]);
+  assertEquals(language("", "en"), ["en"]);
+  assertEquals(language("fil"), ["fil"]);
+});
+
 Deno.test("opds - the account comments hold no '--', which XML comments forbid", async () => {
   const account = {
     user: { username: "pat--x@example.com" },
