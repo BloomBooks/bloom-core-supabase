@@ -4,7 +4,10 @@ import {
   assertRejects,
   assertStringIncludes,
 } from "@std/assert";
-import Catalog, { setNeglectXmlNamespaces } from "../opds/catalog.ts";
+import Catalog, {
+  setNeglectXmlNamespaces,
+  xmlCommentText,
+} from "../opds/catalog.ts";
 import BookEntry, {
   getLevelText,
   getNumberValueFromTags,
@@ -785,8 +788,6 @@ Deno.test("opds - fs links: none for an unknown bucket, a missing baseUrl, or an
 });
 
 // --- feeds that Azure got wrong ---
-
-import { xmlCommentText } from "../opds/catalog.ts";
 
 Deno.test("opds - an ePUB feed with no language takes any ePUB, and one with a language only its own", () => {
   // the fixture's ePUB language is its first langPointer, fil

@@ -346,12 +346,6 @@ export default class Catalog {
       }
     });
 
-    // a facet starts a different feed at its first page; it also drops the tag, as it always has
-    const otherParams = this.GetParamsForHref(params, "&", [
-      "lang",
-      "tag",
-      "page",
-    ]);
     const links = [...consolidatedLanguages.values()]
       .map(
         // NB count="${lang.usageCount}" is tempting, but it will confuse people because that count is
@@ -361,9 +355,13 @@ export default class Catalog {
         (lang) => `<link rel="http://opds-spec.org/facet"
                       iso="${escapeMarkup(lang.isoCode)}"
                       href="${
+                        // a facet starts a different feed at its first page; it also drops the tag, as it always has
                         baseUrl +
-                        ("?lang=" + encodeURIComponent(lang.isoCode)) +
-                        otherParams
+                        this.GetParamsForHref(
+                          { ...params, lang: lang.isoCode },
+                          "?",
+                          ["tag", "page"]
+                        )
                       }"
                       atMost="${lang.usageCount}"
                       title="${escapeMarkup(lang.name)}"
