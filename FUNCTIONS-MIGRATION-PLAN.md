@@ -329,7 +329,8 @@ same daily 22:30 UTC schedule — but the port changed several things:
 - Risk is the **external contract**: OPDS partners consume this XML with their own parsers.
   Mitigate with byte-level diffing of old vs. new output across a matrix of
   `lang`/`tag`/`epub`/`src` parameters before cutover.
-- Needs `BLOOM_PARSE_CATALOG_SERVICE_PASSWORD` (+ unit-test API-account id for tests).
+- Needs `BLOOM_PARSE_CATALOG_SERVICE_PASSWORD` (+ unit-test API-account id for tests), and
+  `OPDS_PAGE_SIZE=100000` on production only (see the §4 secrets checklist).
 - **Egress — a cutover prerequisite** (see [§4 Supabase egress and invocation budget](#supabase-egress-and-invocation-budget)).
   OPDS is the riskiest remaining function for egress. Its responses average **~370 KB**, it
   served 3.8 GB in 30 days (worst day 1.2 GB, a crawl on 2026-10-21), and its traffic is mostly
@@ -357,15 +358,22 @@ same daily 22:30 UTC schedule — but the port changed several things:
   comments hold no `--`, language facets escape their names, and the root's "All books" link drops
   `epub=true`. Links use the public URL that the worker passes
   in `X-Bloom-Public-Url`. Acquisition feeds can be paged in the Parse query (`page=`, 1-based,
-  ordered by title, then `objectId`) with RFC 5005 `first`/`previous`/`next` links. For the first
-  deploy, `OPDS_PAGE_SIZE` is 100,000, the limit of Azure's catalog query, so no feed is split
-  and a client that does not follow `next` links sees no change. It will drop to 500, so that one
-  request never loads a whole language, once the api key holders have been told to follow `next`
-  links. Neither
+  ordered by title, then `objectId`) with RFC 5005 `first`/`previous`/`next` links. The page size
+  comes from the `OPDS_PAGE_SIZE` environment variable, 500 when it is unset; a value that is not a
+  positive whole number also gives 500, with a warning in the log. Production sets 100000, the
+  limit of Azure's catalog query, so that no feed is split and a client that does not follow
+  `next` links sees no change; it will be unset, giving 500, once the api key holders have been
+  told to follow `next` links. Staging leaves it unset, so paging can be tested there. Each
+  function instance logs `opds: page size <n>` once, as it starts. Neither
   wrangler environment lists `opds` in `SUPABASE_FUNCTIONS` yet: production cutover waits for
   the worker's edge cache of feed pages and its per-account rate limits (the egress
   prerequisite below), and the output diff against Azure (`lang`/`tag`/`epub`/`src` matrix)
   still needs to run on staging.
+- Cutover steps for `opds`, in order: set `OPDS_PAGE_SIZE=100000` on the production Supabase
+  project; request a production feed once through the function, then check its logs (Supabase
+  dashboard → Edge Functions → `opds` → Logs) for `opds: page size 100000`. A log line reading
+  500 means the variable is missing or bad, and production would split feeds: stop and fix it
+  before adding `opds` to production's `SUPABASE_FUNCTIONS`.
 
 ### Phase 5 — `stats` (read-only, adds the Postgres dependency)
 - Calls stored procedures in the analytics Postgres DB (read-only user), sometimes seeding a
@@ -492,7 +500,10 @@ api-spec, host/deploy config, READMEs — has been ported here or superseded):
   `api.bloomlibrary.org/v1/...`.
 - **Secrets:** each phase moves its secrets into Supabase project secrets (staging + prod) and
   GitHub Actions secrets for CI. Full inventory is in the Azure repo (`local.settings.json`
-  keys); map naming to the `BLOOM_*` convention started here.
+  keys); map naming to the `BLOOM_*` convention started here. Settings that differ between the
+  projects go in the same place:
+  - `OPDS_PAGE_SIZE` (not a secret): production `100000`; staging unset (500, so paging can be
+    tested there). See Phase 4.
 - **JWT:** each new public function needs `verify_jwt = false` in `supabase/config.toml`
   (or an explicit auth design if we ever want Supabase-native auth).
 - **Testing:** keep the ported Jest tests as Deno tests (pattern established in
@@ -580,7 +591,8 @@ operational, in this order:
    `common.mv_refresh_status()` SECURITY DEFINER function + the freshness watchdog are live and the
    Azure `dailyTimer` is disabled (see Phase 6 above). No `refresh_log` table was needed — the
    watchdog reads pg_cron's own run history through that function.
-7. **Provision production secrets** and repeat the per-function worker extension on
+7. **Provision production secrets** (including `OPDS_PAGE_SIZE=100000`, whose logged value
+   Phase 4's cutover steps check) and repeat the per-function worker extension on
    `api.bloomlibrary.org` (step 4's list).
 8. **Decommission** Azure per the checklist above.
 

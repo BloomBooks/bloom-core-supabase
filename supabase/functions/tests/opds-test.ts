@@ -418,7 +418,12 @@ testRequiringSecrets({
 
 // --- paging (offline: a fake Parse server answers the catalog's queries) ---
 
-import { getApiBaseUrl, OPDS_PAGE_SIZE } from "../opds/catalog.ts";
+import {
+  getApiBaseUrl,
+  kDefaultOpdsPageSize,
+  OPDS_PAGE_SIZE,
+  readOpdsPageSize,
+} from "../opds/catalog.ts";
 import { parsePageParam, readCatalogParams } from "../opds/params.ts";
 import {
   getHarvesterBaseUrl,
@@ -868,8 +873,8 @@ Deno.test("opds - the root's 'All books' link drops the ePUB filter", async () =
   assert(!allBooks.includes("epub="), allBooks);
 });
 
-Deno.test("opds - paging: by default a feed is not split, so every book is on page 1", async () => {
-  // more books than the 500 a page is planned to hold later
+Deno.test("opds - paging: by default a feed pages with OPDS_PAGE_SIZE", async () => {
+  // more books than the default page size
   const books = Array.from({ length: 1234 }, (_, i) => {
     const book = makeTestBook();
     book.objectId = `big${String(i).padStart(5, "0")}`;
@@ -880,10 +885,32 @@ Deno.test("opds - paging: by default a feed is not split, so every book is on pa
   const queries = await withFakeParse(async () => {
     xml = await Catalog.getCatalog("https://example.org/v1/opds", { lang: "en" } as any);
   }, { books });
-  assertEquals(entryIds(xml).length, books.length);
-  assertEquals(linkHref(xml, "next"), undefined);
+  assertEquals(entryIds(xml).length, Math.min(books.length, OPDS_PAGE_SIZE));
+  assertEquals(linkHref(xml, "next") !== undefined, books.length > OPDS_PAGE_SIZE);
   assertEquals(
     queries.map((q) => [q.skip, q.limit]),
     [[0, OPDS_PAGE_SIZE + 1]]
   );
+});
+
+Deno.test("opds - the page size comes from OPDS_PAGE_SIZE, 500 when it is unset or bad", () => {
+  const warnings: string[] = [];
+  const realWarn = console.warn;
+  console.warn = (message: string) => warnings.push(message);
+  try {
+    assertEquals(readOpdsPageSize(undefined), kDefaultOpdsPageSize);
+    assertEquals(readOpdsPageSize(""), kDefaultOpdsPageSize);
+    assertEquals(warnings, [], "unset is not a mistake, so it gives no warning");
+    assertEquals(readOpdsPageSize("100000"), 100000);
+    assertEquals(readOpdsPageSize(" 750 "), 750);
+    assertEquals(warnings, []);
+    for (const bad of ["abc", "0", "-5", "1.5", "1e5", "500x"]) {
+      assertEquals(readOpdsPageSize(bad), kDefaultOpdsPageSize, bad);
+    }
+    assertEquals(warnings.length, 6);
+    assertStringIncludes(warnings[0], 'OPDS_PAGE_SIZE "abc"');
+  } finally {
+    console.warn = realWarn;
+  }
+  assertEquals(kDefaultOpdsPageSize, 500);
 });

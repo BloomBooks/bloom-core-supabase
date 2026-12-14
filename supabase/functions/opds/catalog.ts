@@ -6,6 +6,7 @@ import {
   escapeMarkup,
 } from "../_shared/utils.ts";
 import { DefaultApiBaseUrl } from "./fsLinks.ts";
+import { parsePageParam } from "./params.ts";
 
 const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-catalog;kind=navigation"`;
 
@@ -14,10 +15,31 @@ const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-ca
 // bounds the Parse load and the response size of one request. A page can hold
 // fewer entries than this, because BookEntry leaves out some of the books that
 // the query returns (unharvested, restricted, no ePUB in an ePUB feed...).
-// For now this is the limit of Azure's catalog query, so that no feed is split
-// and a client that does not follow "next" links sees every book. It will drop
-// to 500 once the api key holders have been told to follow "next" links.
-export const OPDS_PAGE_SIZE = 100000;
+// It comes from the OPDS_PAGE_SIZE environment variable, 500 when that is
+// unset. Production sets 100000, the limit of Azure's catalog query, so that no
+// feed is split and a client that does not follow "next" links sees every
+// book, until the api key holders have been told to follow them.
+export const kDefaultOpdsPageSize = 500;
+
+// The page size that an OPDS_PAGE_SIZE value gives: a whole number from 1 up,
+// else the default (with a warning when the value is set but not a number).
+export function readOpdsPageSize(value: string | undefined): number {
+  if (value === undefined || value.trim() === "") {
+    return kDefaultOpdsPageSize;
+  }
+  const size = parsePageParam(value);
+  if (size === undefined) {
+    console.warn(
+      `OPDS_PAGE_SIZE "${value}" is not a positive whole number; using ${kDefaultOpdsPageSize}`
+    );
+    return kDefaultOpdsPageSize;
+  }
+  return size;
+}
+
+export const OPDS_PAGE_SIZE = readOpdsPageSize(Deno.env.get("OPDS_PAGE_SIZE"));
+// once per function instance, so that a deploy's page size can be checked in its logs
+console.log(`opds: page size ${OPDS_PAGE_SIZE}`);
 
 // The base for the fs links we generate, e.g. "https://api.bloomlibrary.org/v1":
 // the feed's URL up to its "/v1" path segment. A request that did not come
