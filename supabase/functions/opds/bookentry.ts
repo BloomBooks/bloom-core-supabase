@@ -1,23 +1,17 @@
 import { getNeglectXmlNamespaces } from "./catalog.ts";
 import BloomParseServer from "../_shared/BloomParseServer.ts";
-import { Environment } from "../_shared/utils.ts";
-
-// Escapes the five XML special characters, replacing the `entities` npm package
-// the Azure version used. Note a deliberate difference: `entities.encodeXML`
-// also emitted every non-ASCII character (code point >= U+0080) as a numeric
-// character reference, whereas this leaves them as raw UTF-8. Both are valid,
-// semantically identical XML under the declared UTF-8 encoding, so every
-// conformant OPDS reader decodes them the same; only a byte-for-byte diff of the
-// feed differs. We intentionally keep the raw-UTF-8 form (simpler, and avoids
-// surrogate-pair handling) rather than reproducing the numeric escaping.
-export function encodeXML(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/'/g, "&apos;")
-    .replace(/"/g, "&quot;");
-}
+// escapeMarkup writes characters outside ASCII as they are, where the Azure
+// version's `entities.encodeXML` wrote them as numeric character references.
+// Both are the same XML under the feed's UTF-8 encoding; only a byte-for-byte
+// diff of the feed differs.
+import { Environment, escapeMarkup } from "../_shared/utils.ts";
+import {
+  DefaultApiBaseUrl,
+  getHarvesterBaseUrl,
+  getImageContentType,
+  getThumbnailUrl,
+  getUploadBaseUrl,
+} from "./fsLinks.ts";
 
 // This static class wraps methods for getting OPDS entry XML text for books in Bloom Library.
 // The "book: any" argument found in many of these methods contains the complete parse books table
@@ -36,7 +30,7 @@ export default class BookEntry {
     desiredLang: string,
     referrerTag: string,
     env?: Environment,
-    apiBaseUrl: string = BloomParseServer.DefaultApiBaseUrl
+    apiBaseUrl: string = DefaultApiBaseUrl
   ): string {
     // these will be excluded by the query, so just being double safe
     if (book.draft) {
@@ -90,7 +84,7 @@ export default class BookEntry {
 
     if (book.authors && book.authors.length > 0) {
       book.authors.map((author: string) => {
-        entry += `<author><name>${encodeXML(author)}</name></author>`;
+        entry += `<author><name>${escapeMarkup(author)}</name></author>`;
       });
     }
     entry += makeElementOrEmpty("published", book.published);
@@ -198,16 +192,16 @@ export default class BookEntry {
 
     let links: string = "";
     // uploaded base URL = https://api.bloomlibrary.org/v1/fs/upload/<book.objectId>/
-    const uploadBaseUrl = BloomParseServer.getUploadBaseUrl(book, apiBaseUrl);
+    const uploadBaseUrl = getUploadBaseUrl(book, apiBaseUrl);
     if (!uploadBaseUrl) {
       //console.log("DEBUG: bad book = " + book ? JSON.stringify(book) : book);
       return links;
     }
     // harvested base URL = https://api.bloomlibrary.org/v1/fs/harvest/<book.objectId>/
-    const harvestBaseUrl = BloomParseServer.getHarvesterBaseUrl(book, apiBaseUrl);
+    const harvestBaseUrl = getHarvesterBaseUrl(book, apiBaseUrl);
     const name = BloomParseServer.getBookFileName(book);
-    const imageHref = BloomParseServer.getThumbnailUrl(book, apiBaseUrl);
-    const imageType = BloomParseServer.getImageContentType(imageHref);
+    const imageHref = getThumbnailUrl(book, apiBaseUrl);
+    const imageType = getImageContentType(imageHref);
     if (imageHref) {
       links += BookEntry.makeLink(
         "Image",
@@ -355,12 +349,12 @@ export default class BookEntry {
 }
 
 function makeElementOrEmpty(tag: string, value: string): string {
-  return value ? `<${tag}>${encodeXML(value)}</${tag}>` : "";
+  return value ? `<${tag}>${escapeMarkup(value)}</${tag}>` : "";
 }
 
 function makeDCElementOrEmpty(tag: string, value: string): string {
   const t = getNeglectXmlNamespaces() ? tag : "dcterms:" + tag;
-  return value ? `<${t}>${encodeXML(value)}</${t}>` : "";
+  return value ? `<${t}>${escapeMarkup(value)}</${t}>` : "";
 }
 
 function makeBloomLevelElementOrEmpty(book: any): string {

@@ -1,11 +1,8 @@
-import { ApiAccount } from "../_shared/BloomParseServer.ts";
-import {
-  Environment,
-  getPublicUrl,
-  parseBooleanQueryParam,
-} from "../_shared/utils.ts";
+import BloomParseServer, { ApiAccount } from "../_shared/BloomParseServer.ts";
+import { DefaultEnvironment, getPublicUrl } from "../_shared/utils.ts";
 import { getApiAccount } from "./apiAccount.ts";
-import Catalog, { CatalogParams, parsePageParam } from "./catalog.ts";
+import Catalog from "./catalog.ts";
+import { readCatalogParams } from "./params.ts";
 
 // Generates an OPDS 1.2 catalog (XML) of Bloom Library books.
 // See https://specs.opds.io/opds-1.2.html for the OPDS catalog standard.
@@ -22,38 +19,17 @@ Deno.serve(async (req: Request) => {
   // (Catalog derives the fs-link base from baseUrl; there is deliberately no
   // shared mutable state between requests.)
 
-  const params: CatalogParams = Object.fromEntries(
-    publicUrl.searchParams.entries()
-  ) as CatalogParams;
-  // The values above are all strings; interpret the boolean-typed params so that
-  // e.g. epub=false / minimalnavlinks=false actually disable the option rather
-  // than being treated as truthy non-empty strings.
-  if (publicUrl.searchParams.has("epub")) {
-    params.epub = parseBooleanQueryParam(publicUrl.searchParams.get("epub"));
+  const read = readCatalogParams(publicUrl.searchParams);
+  if ("error" in read) {
+    return new Response(read.error, { status: 400 });
   }
-  if (publicUrl.searchParams.has("minimalnavlinks")) {
-    params.minimalnavlinks = parseBooleanQueryParam(
-      publicUrl.searchParams.get("minimalnavlinks")
-    );
-  }
-
-  const pageParam = publicUrl.searchParams.get("page");
-  if (pageParam !== null) {
-    const page = parsePageParam(pageParam);
-    if (page === undefined) {
-      return new Response(
-        "page must be a whole number from 1 up (the first page is 1)",
-        { status: 400 }
-      );
-    }
-    params.page = page;
-  }
+  const params = read.params;
 
   let account: ApiAccount | undefined;
   if (params.key) {
     const accountResult = await getApiAccount(
       params.key,
-      (params.src as string)?.toLowerCase() as Environment
+      new BloomParseServer(params.src ?? DefaultEnvironment)
     );
     if (accountResult.resultCode) {
       return new Response(accountResult.errorMessage, {

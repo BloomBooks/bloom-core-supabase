@@ -1,9 +1,12 @@
 import BloomParseServer, { ApiAccount } from "../_shared/BloomParseServer.ts";
-import { DefaultEnvironment, Environment } from "../_shared/utils.ts";
+import { DefaultEnvironment } from "../_shared/utils.ts";
 
+// Looks the account up on `parseServer`, by default the production one.
 export async function getApiAccount(
   key: string,
-  devOrProductionServer?: Environment
+  parseServer: Pick<BloomParseServer, "getApiAccount"> = new BloomParseServer(
+    DefaultEnvironment
+  )
 ): Promise<{
   account?: ApiAccount;
   resultCode: number;
@@ -17,18 +20,7 @@ export async function getApiAccount(
     };
   }
 
-  const parseServer = new BloomParseServer(
-    devOrProductionServer || DefaultEnvironment
-  );
-
   try {
-    // Test hook: simulate the parse server being unreachable. Checked before the
-    // key-format guard so the sentinel need not be a well-formed key (it stands
-    // in for a server error, which in real use happens after a valid-format key).
-    if (key === "pretend-parse-server-down") {
-      throw new Error("pretend problem talking to Parse Server");
-    }
-
     const keyParts = key.split(":");
     if (keyParts.length < 2) {
       return {

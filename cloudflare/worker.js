@@ -100,8 +100,8 @@ function asSocialPage(response) {
 }
 
 // The only place fs may send us: path-style URLs into the four S3 buckets the
-// fs function maps its bucket names to (see BookData.ts kBuckets and
-// BloomParseServer.getS3LinkBase). Anything else is refused, so a bad
+// fs function maps its bucket names to (see kBuckets in
+// supabase/functions/_shared/buckets.ts, and BloomParseServer.getS3LinkBase). Anything else is refused, so a bad
 // redirect can't turn this worker into an open proxy.
 const S3_HOST = "s3.amazonaws.com";
 const S3_BUCKETS = new Set([

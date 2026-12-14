@@ -258,6 +258,7 @@ Deno.test("opds - language catalog without a key still renders (fast test mode)"
 // --- ported from the Azure catalog.test.ts / apiAccount.test.ts ---
 
 import { getApiAccount } from "../opds/apiAccount.ts";
+import BloomParseServer from "../_shared/BloomParseServer.ts";
 import { Environment } from "../_shared/utils.ts";
 import { testRequiringSecrets } from "./testSecrets.ts";
 
@@ -320,10 +321,13 @@ Deno.test("opds - api key: 403 with format hint for a key with no colon", async 
 });
 
 Deno.test("opds - api key: 503 if parse server cannot be reached", async () => {
-  assertEquals(
-    (await getApiAccount("pretend-parse-server-down")).resultCode,
-    503
-  );
+  const unreachable = {
+    getApiAccount: () =>
+      Promise.reject(new Error("pretend problem talking to Parse Server")),
+  };
+  const result = await getApiAccount("pat@example.com:123abcd", unreachable);
+  assertEquals(result.resultCode, 503);
+  assertStringIncludes(result.errorMessage ?? "", "pretend problem");
 });
 
 // --- live tests; skipped unless the relevant env vars are present ---
@@ -375,7 +379,12 @@ testRequiringSecrets({
   secrets: kDevCatalogServiceSecrets,
   fn: async () => {
     assertEquals(
-      (await getApiAccount("bogus", Environment.DEVELOPMENT)).resultCode,
+      (
+        await getApiAccount(
+          "bogus",
+          new BloomParseServer(Environment.DEVELOPMENT)
+        )
+      ).resultCode,
       403
     );
   },
@@ -392,7 +401,7 @@ testRequiringSecrets({
       `unit-test@example.com:${Deno.env.get(
         "BLOOM_PARSE_API_ACCOUNT_OBJECT_ID_UNIT_TEST"
       )}`,
-      Environment.DEVELOPMENT
+      new BloomParseServer(Environment.DEVELOPMENT)
     );
     assertEquals(answer.errorMessage, undefined);
     assertEquals(answer.resultCode, 0);
@@ -406,11 +415,13 @@ testRequiringSecrets({
 
 // --- paging (offline: a fake Parse server answers the catalog's queries) ---
 
+import { getApiBaseUrl, OPDS_PAGE_SIZE } from "../opds/catalog.ts";
+import { parsePageParam, readCatalogParams } from "../opds/params.ts";
 import {
-  getApiBaseUrl,
-  OPDS_PAGE_SIZE,
-  parsePageParam,
-} from "../opds/catalog.ts";
+  getHarvesterBaseUrl,
+  getThumbnailUrl,
+  getUploadBaseUrl,
+} from "../opds/fsLinks.ts";
 
 // Enough books for two full pages and a partial third. Titles repeat (every
 // tenth book shares one), so an order by title alone would leave ties.
@@ -665,5 +676,110 @@ Deno.test("opds - a failed Parse query fails the request even while the other qu
       // the books query answers only after the language query has failed
       booksDelayMs: 50,
     }
+  );
+});
+
+// --- reading the query string ---
+
+function read(query: string) {
+  return readCatalogParams(new URLSearchParams(query));
+}
+
+Deno.test("opds - params: each parameter is read as its own type", () => {
+  assertEquals(
+    read(
+      "lang=fr&tag=list:SEL&key=pat@example.com:1&ref=r&organizeby=language&epub=true&minimalnavlinks=0&src=DEV&page=3"
+    ),
+    {
+      params: {
+        lang: "fr",
+        tag: "list:SEL",
+        key: "pat@example.com:1",
+        ref: "r",
+        organizeby: "language",
+        epub: true,
+        minimalnavlinks: false,
+        src: Environment.DEVELOPMENT,
+        page: 3,
+      },
+    }
+  );
+  // absent parameters stay unset
+  assertEquals(read(""), {
+    params: {
+      lang: undefined,
+      tag: undefined,
+      key: undefined,
+      ref: undefined,
+      organizeby: undefined,
+      epub: undefined,
+      minimalnavlinks: undefined,
+    },
+  });
+});
+
+Deno.test("opds - params: an unknown src is refused; an empty one means the default", () => {
+  for (const src of ["staging", "production", "prod2"]) {
+    const result = read(`lang=fr&src=${src}`);
+    assert("error" in result, src);
+    assertStringIncludes(result.error, "src must be");
+  }
+  const empty = read("lang=fr&src=");
+  assert("params" in empty);
+  assertEquals(empty.params.src, undefined);
+  for (const [src, env] of [
+    ["prod", Environment.PRODUCTION],
+    ["Prod", Environment.PRODUCTION],
+    ["dev", Environment.DEVELOPMENT],
+    ["unit-test", Environment.UNITTEST],
+  ]) {
+    const result = read(`src=${src}`);
+    assert("params" in result, src);
+    assertEquals(result.params.src, env);
+  }
+});
+
+Deno.test("opds - params: a bad page is refused", () => {
+  const result = read("lang=fr&page=0");
+  assert("error" in result);
+  assertStringIncludes(result.error, "page must be");
+});
+
+// --- links to book files ---
+
+function bookIn(bucketFolder: string): any {
+  const book = makeTestBook();
+  book.baseUrl = `https://s3.amazonaws.com/${bucketFolder}/uploader%2fguid%2fMy+Book%2f`;
+  return book;
+}
+
+Deno.test("opds - fs links: a book's buckets follow the upload bucket its baseUrl is in", () => {
+  const prod = bookIn("BloomLibraryBooks");
+  assertEquals(getUploadBaseUrl(prod), `https://api.bloomlibrary.org/v1/fs/upload/${kTestBookId}`);
+  assertEquals(getHarvesterBaseUrl(prod), `https://api.bloomlibrary.org/v1/fs/harvest/${kTestBookId}`);
+
+  const dev = bookIn("BloomLibraryBooks-Sandbox");
+  assertEquals(getUploadBaseUrl(dev, "https://x.org/v1"), `https://x.org/v1/fs/dev-upload/${kTestBookId}`);
+  assertEquals(getHarvesterBaseUrl(dev, "https://x.org/v1"), `https://x.org/v1/fs/dev-harvest/${kTestBookId}`);
+});
+
+Deno.test("opds - fs links: none for an unknown bucket, a missing baseUrl, or an unharvested book", () => {
+  const unknown = bookIn("SomeOtherBucket");
+  assertEquals(getUploadBaseUrl(unknown), undefined);
+  assertEquals(getHarvesterBaseUrl(unknown), undefined);
+  assertEquals(getThumbnailUrl(unknown), undefined);
+
+  const noBaseUrl = makeTestBook();
+  noBaseUrl.baseUrl = undefined;
+  assertEquals(getUploadBaseUrl(noBaseUrl), undefined);
+  assertEquals(getHarvesterBaseUrl(noBaseUrl), undefined);
+
+  const unharvested = bookIn("BloomLibraryBooks");
+  unharvested.harvestState = "New";
+  assertEquals(getHarvesterBaseUrl(unharvested), undefined);
+  // the thumbnail then comes from the upload
+  assertEquals(
+    getThumbnailUrl(unharvested),
+    `https://api.bloomlibrary.org/v1/fs/upload/${kTestBookId}/thumbnail-256.png?version=${unharvested.updatedAt}`
   );
 });

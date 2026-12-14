@@ -1,4 +1,5 @@
 import { Environment } from "./utils.ts";
+import { uploadS3BucketFor } from "./buckets.ts";
 
 export type User = {
   objectId: string;
@@ -88,17 +89,15 @@ export default class BloomParseServer {
     const baseUrl: string = rawBaseUrl.replace(/%2f/g, "/"); // I don't know why anyone thinks / needs to be url-encoded.
     const urlWithoutFinalSlash = baseUrl.replace(/\/$/, "");
     let url: string;
-    if (bucket.startsWith("BloomLibraryBooks")) {
+    const uploadBucket = uploadS3BucketFor(bucket);
+    if (!uploadBucket) {
       url = urlWithoutFinalSlash;
     } else {
-      // chop off the title at the end of baseUrl.
+      // The harvester's folder has no title: chop it off the end of baseUrl.
       const idx = urlWithoutFinalSlash.lastIndexOf("/");
-      url = urlWithoutFinalSlash.substring(0, idx);
-      if (bucket === "bloomharvest-sandbox") {
-        url = url.replace("BloomLibraryBooks-Sandbox", bucket);
-      } else if (bucket === "bloomharvest") {
-        url = url.replace("BloomLibraryBooks", bucket);
-      }
+      url = urlWithoutFinalSlash
+        .substring(0, idx)
+        .replace(`/${uploadBucket}/`, `/${bucket}/`);
     }
     const idxCheck = url.indexOf("/" + bucket + "/");
     if (idxCheck < 0) {
@@ -107,126 +106,6 @@ export default class BloomParseServer {
       );
     }
     return url;
-  }
-
-  // Get the URL where we find book thumbnails if they have not been harvested recently
-  // enough to have a harvester-produced thumbnail. Includes a fake query designed to defeat
-  // caching of the thumbnail if the book might have been modified since last cached.
-  private static getLegacyThumbnailUrl(book: any, apiBaseUrl: string) {
-    const baseUrl = this.getUploadBaseUrl(book, apiBaseUrl);
-    if (!baseUrl) {
-      return undefined;
-    }
-    return `${baseUrl}/thumbnail-256.png?version=${book.updatedAt}`;
-  }
-
-  // Get the URL where we find book thumbnails if they have been harvested recently
-  // enough to have a harvester-produced thumbnail. Includes a fake query designed to defeat
-  // caching of the thumbnail if the book might have been modified since last cached.
-  private static getHarvesterProducedThumbnailUrl(
-    book: any,
-    apiBaseUrl: string
-  ): string | undefined {
-    const harvestTime = book.harvestStartedAt;
-    if (!harvestTime || new Date(harvestTime.iso) < new Date(2020, 1, 11, 11)) {
-      // That date above is FEBRUARY 12! at 11am. If the harvest time is before that,
-      // the book was not harvested recently enough to have a useful harvester thumbnail.
-      // (We'd prefer to do this with harvester version, or even to just be
-      // able to assume that any harvested book has this, but it's not yet so.
-      // When it is, we can use harvestState === "Done" and remove harvestStartedAt from
-      // Book, IBasicBookInfo, and the keys for BookGroup queries.)
-      return undefined;
-    }
-    const harvesterBaseUrl = this.getHarvesterBaseUrl(book, apiBaseUrl);
-    if (!harvesterBaseUrl) {
-      return undefined;
-    }
-    return `${harvesterBaseUrl}/thumbnails/thumbnail-256.png?version=${book.updatedAt}`;
-  }
-
-  // Get the place we should look for a book thumbnail.
-  public static getThumbnailUrl(
-    book: any,
-    apiBaseUrl: string = BloomParseServer.DefaultApiBaseUrl
-  ) {
-    return (
-      this.getHarvesterProducedThumbnailUrl(book, apiBaseUrl) ||
-      this.getLegacyThumbnailUrl(book, apiBaseUrl)
-    );
-  }
-
-  private static isHarvested(book: any) {
-    return book && book.harvestState === "Done";
-  }
-
-  // The public base URL of this API, used when generating links to the fs function.
-  // Callers that know the URL the request actually arrived on (e.g. opds) pass it
-  // through the apiBaseUrl parameters instead of relying on this default.
-  public static readonly DefaultApiBaseUrl = "https://api.bloomlibrary.org/v1";
-
-  // typical book.baseUrl:
-  // https://s3.amazonaws.com/BloomLibraryBooks-Sandbox/ken%40example.com%2faa647178-ed4d-4316-b8bf-0dc94536347d%2fsign+language+test%2f
-  // want:
-  // https://api.bloomlibrary.org/v1/fs/dev-upload/U8INuhZHlU
-  // We come up with that URL by
-  //  (a) start new URL with "https://api.bloomlibrary.org/v1/fs"
-  //  (b) match BloomLibraryBooks{-Sandbox} in input URL to {dev-}upload in output URL
-  //  (c) append another / and book's objectId
-  public static getUploadBaseUrl(
-    book: any,
-    apiBaseUrl: string = BloomParseServer.DefaultApiBaseUrl
-  ): string | undefined {
-    if (!book) {
-      return undefined;
-    }
-    if (!book.baseUrl) {
-      return undefined;
-    }
-    if (book.baseUrl.includes("/BloomLibraryBooks-Sandbox/")) {
-      return `${apiBaseUrl}/fs/dev-upload/${book.objectId}`;
-    } else if (book.baseUrl.includes("/BloomLibraryBooks/")) {
-      return `${apiBaseUrl}/fs/upload/${book.objectId}`;
-    } else {
-      return undefined; // things have changed: we don't know what's what any longer...
-    }
-  }
-
-  // typical book.baseUrl:
-  // https://s3.amazonaws.com/BloomLibraryBooks-Sandbox/ken%40example.com%2faa647178-ed4d-4316-b8bf-0dc94536347d%2fsign+language+test%2f
-  // want:
-  // https://api.bloomlibrary.org/v1/fs/dev-harvest/U8INuhZHlU
-  // We come up with that URL by
-  //  (a) start new URL with "https://api.bloomlibrary.org/v1/fs/"
-  //  (b) match BloomLibraryBooks{-Sandbox} in input URL to {dev-}harvest in output URL
-  //  (c) append another / and book's objectId
-  public static getHarvesterBaseUrl(
-    book: any,
-    apiBaseUrl: string = BloomParseServer.DefaultApiBaseUrl
-  ): string | undefined {
-    if (!book) {
-      return undefined;
-    }
-    if (book.baseUrl === null) {
-      return undefined;
-    }
-    if (!this.isHarvested(book)) {
-      return undefined;
-    }
-    if (book.baseUrl.includes("/BloomLibraryBooks-Sandbox/")) {
-      return `${apiBaseUrl}/fs/dev-harvest/${book.objectId}`;
-    } else if (book.baseUrl.includes("/BloomLibraryBooks/")) {
-      return `${apiBaseUrl}/fs/harvest/${book.objectId}`;
-    } else {
-      return undefined; // things have changed: we don't know what's what any longer...
-    }
-  }
-
-  public static getImageContentType(href: string | undefined) {
-    let imageType = "image/jpeg";
-    if (href && href.toLowerCase().includes(".png")) {
-      imageType = "image/png";
-    }
-    return imageType;
   }
 
   public static MakeUrlSafe(text: string): string {

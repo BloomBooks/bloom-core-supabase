@@ -1,6 +1,7 @@
 import BookEntry from "./bookentry.ts";
 import BloomParseServer, { ApiAccount } from "../_shared/BloomParseServer.ts";
 import { DefaultEnvironment, Environment } from "../_shared/utils.ts";
+import { DefaultApiBaseUrl } from "./fsLinks.ts";
 
 const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-catalog;kind=navigation"`;
 
@@ -12,24 +13,13 @@ const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-ca
 // Partners consume these feeds, so tell them before making this smaller.
 export const OPDS_PAGE_SIZE = 500;
 
-// Reads the `page` query parameter: a whole number from 1 up, or undefined
-// when the value is anything else.
-export function parsePageParam(value: string): number | undefined {
-  const text = value.trim();
-  if (!/^\d+$/.test(text)) {
-    return undefined;
-  }
-  const page = Number(text);
-  return Number.isSafeInteger(page) && page >= 1 ? page : undefined;
-}
-
 // The base for the fs links we generate, e.g. "https://api.bloomlibrary.org/v1":
 // the feed's URL up to its "/v1" path segment. A request that did not come
 // through the routing worker can have no "/v1" in its URL (the edge runtime
 // shows the function its path as "/opds"); its links then point at the public API.
 export function getApiBaseUrl(feedUrl: string): string {
   const match = /^(.*?\/v1)(\/|$)/.exec(feedUrl);
-  return match ? match[1] : BloomParseServer.DefaultApiBaseUrl;
+  return match ? match[1] : DefaultApiBaseUrl;
 }
 
 // NB: The OPDS catalogs from Global Digital Library and StoryWeaver both give both ePUB and pdf links,
@@ -49,8 +39,8 @@ export type CatalogParams = {
   tag?: string; // we find books that contain this tag
   key?: string; // the apiAccount key for using this API
   // Organize by is currently undefined or language. We could add "collection" some day.
-  // if undefined, then we're at the root
-  organizeby?: "language";
+  // if undefined, then we're at the root. (Any other value also lists the languages.)
+  organizeby?: string;
   // if minimalnavlinks=true, don't:
   // * list "start", "up", and "self"
   // * list all the languages if we've already specified the language we want
@@ -59,7 +49,7 @@ export type CatalogParams = {
   // This would at a minimum mean that we only show books that have epubs. Ideally languages too.
   // And possibly we wouldn't require an apiAccount key, if we ever implement rate-limiting by IP address.
   epub?: boolean; // only show epubs  (and ideally, languages) with epubs
-  src?: "dev" | "prod";
+  src?: Environment; // which Parse server; undefined means the default
   // which page of an acquisition feed (1-based; undefined means the first)
   page?: number;
 };
@@ -73,10 +63,7 @@ export default class Catalog {
     apiAccount?: ApiAccount,
     skipServerElementsForFastTesting?: boolean
   ): Promise<string> {
-    const parseServer = new BloomParseServer(
-      ((params["src"] as string)?.toLowerCase() as Environment) ||
-        DefaultEnvironment
-    );
+    const parseServer = new BloomParseServer(params.src ?? DefaultEnvironment);
 
     // if there are no filters (language or type of artifact), return our root navigation choices
     if (!params.lang && !params.organizeby && !params.tag)

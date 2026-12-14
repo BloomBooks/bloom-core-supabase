@@ -351,7 +351,8 @@ same daily 22:30 UTC schedule — but the port changed several things:
   token past bot rule A. Thumbnail links stay unsigned.
 - Status: **implemented, not routed** (`supabase/functions/opds/`, BL-17460). XML generation,
   book filtering, and api-account gating are ported verbatim (the `entities` npm dependency
-  replaced by an equivalent local `encodeXML`). Links use the public URL that the worker passes
+  replaced by the shared `escapeMarkup`, which leaves non-ASCII characters as UTF-8). Unlike
+  Azure, an unknown `src=` gets a 400 instead of silently meaning production. Links use the public URL that the worker passes
   in `X-Bloom-Public-Url`. Unlike Azure, acquisition feeds are paged in the Parse query
   (`page=`, 1-based; `OPDS_PAGE_SIZE` = 500 entries, ordered by title, then `objectId`) with RFC 5005
   `first`/`previous`/`next` links, so one request never loads a whole language. Neither
