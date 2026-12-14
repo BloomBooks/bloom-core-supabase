@@ -384,6 +384,29 @@ testRequiringSecrets({
 });
 
 testRequiringSecrets({
+  name: "opds - live: the query keeps exactly the books BookEntry makes entries for",
+  secrets: kProdParseSecrets,
+  fn: async () => {
+    // Every French book, filtered once by Parse with the feed's conditions and
+    // once by BookEntry, one by one. French has ePUBs with no langTag whose
+    // book's first language is French (17 in December 2026), which only the
+    // "langPointers.0" condition keeps.
+    const parseServer = new BloomParseServer(Environment.PRODUCTION);
+    const ids = (books: any[]) => books.map((book) => book.objectId).sort();
+    const all = await parseServer.getBooksForCatalog("fr", undefined, 0, 0, 100000, []);
+    for (const epub of [false, true]) {
+      const kept = await parseServer.getBooksForCatalog(
+        "fr", undefined, 0, 0, 100000,
+        BookEntry.getCatalogConditions(epub, "fr")
+      );
+      const shown = booksAFeedShows(all, "fr", epub);
+      assert(shown.length > 0, `epub=${epub}`);
+      assertEquals(ids(kept), ids(shown), `epub=${epub}`);
+    }
+  },
+});
+
+testRequiringSecrets({
   name: "opds - live: tag query returns a bounded set of books",
   secrets: kProdParseSecrets,
   fn: async () => {
@@ -447,6 +470,10 @@ import {
 } from "../opds/catalog.ts";
 import { parsePageParam, readCatalogParams } from "../opds/params.ts";
 import {
+  fsBucketForBook,
+  kUploadBucketBaseUrlPattern,
+} from "../_shared/buckets.ts";
+import {
   getHarvesterBaseUrl,
   getThumbnailUrl,
   getUploadBaseUrl,
@@ -468,31 +495,53 @@ const kFakeBooks = Array.from({ length: kFakeBookCount }, (_, i) => {
   return book;
 });
 
-// Whether `book` meets the conditions in a Parse `where` on its `show` field
-// (equality, $ne, $exists, $in, and an $or of them), the way Parse's MongoDB
-// evaluates them: a null in $in matches a missing value too. Other conditions
-// are not modelled: the fake books all meet them.
-function meetsShowConditions(book: any, where: Record<string, any>): boolean {
+// Whether `book` meets the conditions that a catalog query passes in its
+// `where.$and` (from BookEntry.getCatalogConditions), the way Parse's MongoDB
+// evaluates them: a dotted key reaches into objects and array elements, a
+// condition on an array is met by any of its elements, and a null in $in
+// matches a missing value too. The conditions getBooksForCatalog adds itself
+// (circulation, draft, embargo, the feed's language or tag) are not modelled:
+// the fake books all meet them.
+function meetsCatalogConditions(book: any, where: Record<string, any>): boolean {
+  return meetsConditions(book, { $and: where.$and ?? [] });
+}
+
+function meetsConditions(book: any, where: Record<string, any>): boolean {
   return Object.entries(where).every(([key, condition]) => {
     if (key === "$or") {
-      return condition.some((c: any) => meetsShowConditions(book, c));
+      return condition.some((c: any) => meetsConditions(book, c));
     }
-    if (!key.startsWith("show.")) return true;
-    const value = key
-      .split(".")
-      .slice(1)
-      .reduce((v: any, part) => v?.[part], book.show);
+    if (key === "$and") {
+      return condition.every((c: any) => meetsConditions(book, c));
+    }
+    const value = key.split(".").reduce((v: any, part) => v?.[part], book);
+    // the value, or each element of an array value, as MongoDB matches them
+    const values = Array.isArray(value) ? value : [value ?? null];
     if (condition === null || typeof condition !== "object") {
-      return value === condition;
+      return values.includes(condition);
     }
     return Object.entries(condition).every(([op, operand]: [string, any]) => {
       switch (op) {
         case "$ne":
-          return value !== operand;
+          return !values.includes(operand);
         case "$exists":
           return (value !== undefined) === operand;
         case "$in":
-          return operand.includes(value ?? null);
+          return values.some((v) => operand.includes(v));
+        case "$nin":
+          return !values.some((v) => operand.includes(v));
+        case "$regex":
+          return values.some(
+            (v) => typeof v === "string" && new RegExp(operand).test(v)
+          );
+        case "$inQuery":
+          // the fake books' languages are inline, not pointers
+          if (operand.className !== "language") {
+            throw new Error(`the fake Parse does not know ${operand.className}`);
+          }
+          return values.some(
+            (v) => v !== null && meetsConditions(v, operand.where)
+          );
         default:
           throw new Error(`the fake Parse does not know ${op}`);
       }
@@ -502,8 +551,8 @@ function meetsShowConditions(book: any, where: Record<string, any>): boolean {
 
 // Stands in for Parse's books and language queries while `fn` runs, with
 // `options.books` as the books table (by default kFakeBooks). The books query
-// keeps the books that meet its conditions on `show` (see
-// meetsShowConditions). The language
+// keeps the books that meet the feed's conditions (see
+// meetsCatalogConditions). The language
 // query finds no languages unless `options.languages` answers it instead, and
 // the books query answers after `options.booksDelayMs`, if given. Like
 // MongoDB, it sorts by the keys in `order` and breaks remaining ties in an
@@ -538,7 +587,7 @@ async function withFakeParse(
       .split(",")
       .filter((k: string) => k);
     const shuffled = books
-      .filter((book) => meetsShowConditions(book, where))
+      .filter((book) => meetsCatalogConditions(book, where))
       .map((book) => ({ book, tieBreak: Math.random() }))
       .sort((a, b) => a.tieBreak - b.tieBreak)
       .map((x) => x.book);
@@ -717,7 +766,7 @@ Deno.test("opds - paging: the root and the language list are not paged", async (
   assert(!languages.includes(`rel="next"`));
 });
 
-// --- paging of ePUB feeds: the ePUB conditions are in the Parse query ---
+// --- paging: the feed's conditions are in the Parse query ---
 
 // Fake books, one for each [show.epub, first language] pair in `shapes`, in
 // that order of title. Each book's languages are that language and "en".
@@ -734,14 +783,16 @@ function makeEpubBooks(shapes: [unknown, string][]): any[] {
   });
 }
 
-// The books that an ePUB feed in `lang` shows, as BookEntry decides them one
-// by one, in the feed's order.
-function booksAnEpubFeedShows(books: any[], lang: string): string[] {
-  return books
-    .filter((book) =>
-      BookEntry.getOpdsEntryForBook(book, true, lang, "").startsWith("<entry>")
-    )
-    .map((book) => book.bookInstanceId);
+// The books that a feed in `lang` (ePUB-only or not) shows, as BookEntry
+// decides them one by one, in the feed's order.
+function booksAFeedShows(books: any[], lang: string, epub: boolean): any[] {
+  return books.filter((book) =>
+    BookEntry.getOpdsEntryForBook(book, epub, lang, "").startsWith("<entry>")
+  );
+}
+
+function instanceIds(books: any[]): string[] {
+  return books.map((book) => book.bookInstanceId);
 }
 
 // Every page of a feed, following its next links from page 1.
@@ -755,30 +806,6 @@ async function getAllPages(
   } while (linkHref(pages[pages.length - 1], "next"));
   return pages;
 }
-
-Deno.test("opds - paging: a page of an ePUB feed holds a full page of ePUBs (lang=tpi&epub=true)", async () => {
-  // Like Tok Pisin on Bloom Library: most books in the language have no ePUB
-  // in it, so a page of the language's books would hold few or no ePUBs.
-  const shapes: [unknown, string][] = [];
-  for (let i = 0; i < 100; i++) {
-    shapes.push(
-      i % 4 === 0
-        ? [{ harvester: true, langTag: "tpi" }, "tpi"] // shown
-        : [{ harvester: true, langTag: "en" }, "tpi"] // an English ePUB
-    );
-  }
-  const books = makeEpubBooks(shapes);
-  const expected = booksAnEpubFeedShows(books, "tpi");
-  assertEquals(expected.length, 25);
-
-  let pages: string[] = [];
-  await withFakeParse(async () => {
-    pages = await getAllPages({ lang: "tpi", epub: true }, 10);
-  }, { books });
-
-  assertEquals(pages.map((xml) => entryIds(xml).length), [10, 10, 5]);
-  assertEquals(pages.flatMap(entryIds), expected);
-});
 
 Deno.test("opds - paging: an ePUB feed's query keeps every book that BookEntry shows", async () => {
   // Each way the ePUB checks of getOpdsEntryForBook can decide, so that the
@@ -802,7 +829,7 @@ Deno.test("opds - paging: an ePUB feed's query keeps every book that BookEntry s
     [{ harvester: true, langTag: null }, "en"], // not
   ];
   const books = makeEpubBooks(shapes);
-  const expected = booksAnEpubFeedShows(books, "tpi");
+  const expected = instanceIds(booksAFeedShows(books, "tpi", true));
   assertEquals(expected, [0, 3, 5, 11, 13, 14].map((i) => books[i].bookInstanceId));
 
   for (const pageSize of [2, 100]) {
@@ -811,6 +838,52 @@ Deno.test("opds - paging: an ePUB feed's query keeps every book that BookEntry s
       pages = await getAllPages({ lang: "tpi", epub: true }, pageSize);
     }, { books });
     assertEquals(pages.flatMap(entryIds), expected, `page size ${pageSize}`);
+  }
+});
+
+Deno.test("opds - paging: every page but the last is full when the feed leaves books out (lang=tpi, and lang=tpi&epub=true)", async () => {
+  // Each way getOpdsEntryForBook can leave a book out, interleaved with books
+  // it shows, so that a query that let them through would make short pages.
+  // Like Tok Pisin on Bloom Library, where most books have no Tok Pisin ePUB,
+  // an ePUB feed paged before the filters would have empty pages.
+  const kinds: [string, (book: any) => void][] = [
+    ["shown", () => {}],
+    ["unharvested", (book) => (book.harvestState = "New")],
+    ["shown: internetLimits null", (book) => (book.internetLimits = null)],
+    ["restricted", (book) => (book.internetLimits = { countries: ["xx"] })],
+    ["shown: internetLimits false", (book) => (book.internetLimits = false)],
+    ["awaiting review", (book) => book.tags.push("system:Incoming")],
+    ["no baseUrl", (book) => delete book.baseUrl],
+    ["unknown bucket", (book) => (book.baseUrl = "https://s3.amazonaws.com/OtherBucket/x/")],
+    ["ePUB hidden", (book) => (book.show.epub = { harvester: false, langTag: "tpi" })],
+    ["ePUB in en", (book) => (book.show.epub = { harvester: true, langTag: "en" })],
+    ["ePUB with no langTag, first language en", (book) => {
+      book.show.epub = { harvester: true };
+      book.langPointers.reverse();
+    }],
+  ];
+  const books = makeEpubBooks(
+    Array.from({ length: kinds.length * 4 }, () => [{ harvester: true, langTag: "tpi" }, "tpi"])
+  );
+  books.forEach((book, i) => kinds[i % kinds.length][1](book));
+
+  for (const epub of [false, true]) {
+    const expected = instanceIds(booksAFeedShows(books, "tpi", epub));
+    // the feed leaves books of every kind but "shown" out
+    assertEquals(expected.length, epub ? 12 : 24);
+    for (const pageSize of [3, 5]) {
+      let pages: string[] = [];
+      await withFakeParse(async () => {
+        pages = await getAllPages({ lang: "tpi", epub }, pageSize);
+      }, { books });
+      const message = `epub=${epub}, page size ${pageSize}`;
+      assertEquals(pages.flatMap(entryIds), expected, message);
+      assertEquals(
+        pages.slice(0, -1).map((xml) => entryIds(xml).length),
+        pages.slice(0, -1).map(() => pageSize),
+        message
+      );
+    }
   }
 });
 
@@ -962,6 +1035,20 @@ Deno.test("opds - fs links: a book's buckets follow the upload bucket its baseUr
   const dev = bookIn("BloomLibraryBooks-Sandbox");
   assertEquals(getUploadBaseUrl(dev, "https://x.org/v1"), `https://x.org/v1/fs/dev-upload/${kTestBookId}`);
   assertEquals(getHarvesterBaseUrl(dev, "https://x.org/v1"), `https://x.org/v1/fs/dev-harvest/${kTestBookId}`);
+});
+
+Deno.test("opds - fs links: the query's baseUrl pattern matches where a bucket is found", () => {
+  for (const folder of [
+    "BloomLibraryBooks",
+    "SomeOtherBucket",
+  ]) {
+    const { baseUrl } = bookIn(folder);
+    assertEquals(
+      new RegExp(kUploadBucketBaseUrlPattern).test(baseUrl),
+      fsBucketForBook(baseUrl, false) !== undefined,
+      folder
+    );
+  }
 });
 
 Deno.test("opds - fs links: none for an unknown bucket, a missing baseUrl, or an unharvested book", () => {

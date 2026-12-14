@@ -1,10 +1,13 @@
 import { getNeglectXmlNamespaces } from "./catalog.ts";
-import BloomParseServer from "../_shared/BloomParseServer.ts";
+import BloomParseServer, {
+  languageInQuery,
+} from "../_shared/BloomParseServer.ts";
 // escapeMarkup writes characters outside ASCII as they are, where the Azure
 // version's `entities.encodeXML` wrote them as numeric character references.
 // Both are the same XML under the feed's UTF-8 encoding; only a byte-for-byte
 // diff of the feed differs.
 import { Environment, escapeMarkup } from "../_shared/utils.ts";
+import { kUploadBucketBaseUrlPattern } from "../_shared/buckets.ts";
 import {
   DefaultApiBaseUrl,
   getHarvesterBaseUrl,
@@ -25,8 +28,8 @@ export default class BookEntry {
   // artifacts or some other reason), then an empty string is returned.
   // Note that the list of books has already been filtered for inCirculation being true and
   // for desiredLang being listed in book.langPointers, so those values do not need to be checked
-  // in this code.  It still needs to check whether individual artifacts exist and are approved for
-  // publication, and whether the book is restricted from internet distribution for some reason.
+  // in this code. The checks below are the reference that getCatalogConditions must match: the
+  // tests compare the books the two keep.
   public static getOpdsEntryForBook(
     book: any,
     epubOnly: boolean,
@@ -123,34 +126,57 @@ export default class BookEntry {
     return entry + `</entry>`;
   }
 
-  // Parse query conditions that pick the books an ePUB feed lists, so that the
-  // feed's paging counts only those books: the ePUB checks of
-  // getOpdsEntryForBook (shouldWeIncludeLink for the ePUB, and the ePUB's
-  // language), written as a Parse `where`. One check stays in the code only: an
-  // ePUB with no langTag gets its language from the book's languages, which a
-  // query can't do, so the query keeps every such ePUB and getOpdsEntryForBook
-  // decides. Change these together with those checks.
-  public static getEpubOnlyConditions(
+  // Parse query conditions, all of which a book must meet, that keep exactly
+  // the books getOpdsEntryForBook makes an entry for, so that the feed's
+  // paging counts only those books and every page but the last is full. They
+  // are getOpdsEntryForBook's checks written as a Parse `where`: change the
+  // two together. (The feed's query itself picks the language or tag and
+  // leaves out drafts and books out of circulation.)
+  public static getCatalogConditions(
+    epubOnly: boolean,
     desiredLang: string | undefined
-  ): Record<string, unknown> {
-    return {
-      "show.epub.exists": { $ne: false },
-      // the first judge with an opinion decides, as in shouldWeIncludeLink:
-      // the judge says to show it, and no judge before it has an opinion
-      $or: kJudges.map((judge, i) => ({
-        ...Object.fromEntries(
-          kJudges
-            .slice(0, i)
-            .map((earlier) => [`show.epub.${earlier}`, { $exists: false }])
-        ),
-        [`show.epub.${judge}`]: true,
-      })),
-      // the langTag is the language, or there is none: "", null or missing
-      // (in Parse's MongoDB, a null in $in matches a missing field too)
-      ...(desiredLang
-        ? { "show.epub.langTag": { $in: [desiredLang, "", null] } }
-        : {}),
-    };
+  ): Record<string, unknown>[] {
+    const conditions: Record<string, unknown>[] = [
+      // internetLimits is unset, or holds a value that is not truthy (in
+      // Parse's MongoDB, a null in $in matches a missing field too)
+      { internetLimits: { $in: [null, false, 0, ""] } },
+      { tags: { $nin: ["system:Incoming"] } },
+      { harvestState: "Done" },
+      // getLinkElements finds the book's files
+      { baseUrl: { $regex: kUploadBucketBaseUrlPattern } },
+    ];
+    if (epubOnly) {
+      conditions.push(
+        { "show.epub.exists": { $ne: false } },
+        // the first judge with an opinion decides, as in shouldWeIncludeLink:
+        // the judge says to show it, and no judge before it has an opinion
+        {
+          $or: kJudges.map((judge, i) => ({
+            ...Object.fromEntries(
+              kJudges
+                .slice(0, i)
+                .map((earlier) => [`show.epub.${earlier}`, { $exists: false }])
+            ),
+            [`show.epub.${judge}`]: true,
+          })),
+        }
+      );
+      if (desiredLang) {
+        // getEpubLanguage: the langTag, or with none ("", null or missing),
+        // the book's first language. A feed in a language lists only books
+        // with that language in langPointers, so there is a first one.
+        conditions.push({
+          $or: [
+            { "show.epub.langTag": desiredLang },
+            {
+              "show.epub.langTag": { $in: ["", null] },
+              "langPointers.0": languageInQuery(desiredLang),
+            },
+          ],
+        });
+      }
+    }
+    return conditions;
   }
 
   // The language of the book's ePUB, or undefined when nothing says.

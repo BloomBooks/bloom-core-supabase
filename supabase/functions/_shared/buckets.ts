@@ -49,6 +49,12 @@ const kUploadBuckets = [...kBuckets.values()]
     environment: bucket.environment,
   }));
 
+// A regular expression that a baseUrl matches when fsBucketForBook finds its
+// bucket, for a query that keeps only books whose files can be linked.
+export const kUploadBucketBaseUrlPattern = kUploadBuckets
+  .map(({ needle }) => needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+  .join("|");
+
 function bucketKeyFor(
   environment: Environment,
   harvested: boolean

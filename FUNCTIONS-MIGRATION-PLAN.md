@@ -360,10 +360,11 @@ same daily 22:30 UTC schedule — but the port changed several things:
   value as on), a tag feed's self and start links keep its `tag=` (Azure dropped it), and a `lang=`
   or `tag=` holding `"&<` gives a valid feed (Azure answered 500). Links use the public URL that the worker passes
   in `X-Bloom-Public-Url`. Acquisition feeds can be paged in the Parse query (`page=`, 1-based,
-  ordered by title, then `objectId`) with RFC 5005 `first`/`previous`/`next` links. An ePUB feed's
-  query holds its ePUB conditions (`BookEntry.getEpubOnlyConditions`), so that each page counts only
-  books with a suitable ePUB; otherwise a language with few ePUBs in it, such as Tok Pisin, gets
-  empty pages. The page size
+  ordered by title, then `objectId`) with RFC 5005 `first`/`previous`/`next` links. The query
+  holds every check that decides whether a book gets an entry (`BookEntry.getCatalogConditions`:
+  harvested, not restricted, not awaiting review, files in a known bucket, and for an ePUB feed an
+  ePUB to show in the feed's language), so every page but the last is full; otherwise a language
+  with few ePUBs in it, such as Tok Pisin, gets empty pages. The page size
   comes from the `OPDS_PAGE_SIZE` environment variable, 500 when it is unset; a value that is not a
   positive whole number also gives 500, with a warning in the log. Production sets 100000, the
   limit of Azure's catalog query, so that no feed is split and a client that does not follow
