@@ -14,12 +14,22 @@ export const OPDS_PAGE_SIZE = 500;
 
 // Reads the `page` query parameter: a whole number from 1 up, or undefined
 // when the value is anything else.
-export function parsePageParam(value: string | null): number | undefined {
-  if (value === null || !/^\d+$/.test(value.trim())) {
+export function parsePageParam(value: string): number | undefined {
+  const text = value.trim();
+  if (!/^\d+$/.test(text)) {
     return undefined;
   }
-  const page = Number(value.trim());
+  const page = Number(text);
   return Number.isSafeInteger(page) && page >= 1 ? page : undefined;
+}
+
+// The base for the fs links we generate, e.g. "https://api.bloomlibrary.org/v1":
+// the feed's URL up to its "/v1" path segment. A request that did not come
+// through the routing worker can have no "/v1" in its URL (the edge runtime
+// shows the function its path as "/opds"); its links then point at the public API.
+export function getApiBaseUrl(feedUrl: string): string {
+  const match = /^(.*?\/v1)(\/|$)/.exec(feedUrl);
+  return match ? match[1] : BloomParseServer.DefaultApiBaseUrl;
 }
 
 // NB: The OPDS catalogs from Global Digital Library and StoryWeaver both give both ePUB and pdf links,
@@ -68,11 +78,6 @@ export default class Catalog {
         DefaultEnvironment
     );
 
-    // the base for the fs links we generate, e.g. "https://api.bloomlibrary.org/v1"
-    const apiBaseUrl = baseUrl.substring(0, baseUrl.indexOf("v1") + 2);
-
-    const header = this.makeHeaderElements(apiAccount);
-
     // if there are no filters (language or type of artifact), return our root navigation choices
     if (!params.lang && !params.organizeby && !params.tag)
       return Catalog.makeRootXml(
@@ -80,6 +85,8 @@ export default class Catalog {
         { ...params, page: undefined }, // the root is not paged
         apiAccount
       );
+
+    const header = this.makeHeaderElements(apiAccount);
 
     // Review: is this true? http://opds-browser-demo.herokuapp.com/ likes to have
     // the list, but the Thorium epub client gets confused by it, such that you end up seeing
@@ -89,28 +96,33 @@ export default class Catalog {
     // like an epub reader app to let you navigate to other places without having to have a memory
     // of what it has seen previously. The user can avoid the unnecessary computation and
     // bandwidth involved in these links by using the `minimalnavlinks=true` parameter.
-    const languageLinks =
+    // The language links and the book entries come from separate Parse
+    // queries, which run at the same time.
+    const languageLinksPromise =
       // skip if we are already zoomed in on one language AND they don't want extra links
       ((params.tag || params.lang) && params.minimalnavlinks) ||
       // unit testing
       skipServerElementsForFastTesting
-        ? ""
-        : await Catalog.getLanguageLinks(parseServer, params, baseUrl);
+        ? Promise.resolve("")
+        : Catalog.getLanguageLinks(parseServer, params, baseUrl);
 
     let bookEntries = "";
     let pagingLinks = "";
-    // bookEntries will be null at the root, when they haven't selected a language yet (or if the unit tests don't want us to run the server query)
+    // there are no book entries until they have chosen a language or tag (or if the unit tests don't want us to run the server query)
     if (!skipServerElementsForFastTesting && (params.lang || params.tag)) {
-      const page = await Catalog.getEntries(
+      const page = params.page ?? 1;
+      const { entries, hasMore } = await Catalog.getEntries(
         parseServer,
         params,
+        page,
         this.getEmbargoDays(apiAccount),
-        apiBaseUrl
+        getApiBaseUrl(baseUrl)
       );
-      bookEntries = page.entries;
+      bookEntries = entries;
       // Paging links are not navigation, so minimalnavlinks keeps them.
-      pagingLinks = this.makePagingLinks(params, baseUrl, page.hasMore);
+      pagingLinks = this.makePagingLinks(params, page, baseUrl, hasMore);
     }
+    const languageLinks = await languageLinksPromise;
 
     return `<?xml version="1.0" encoding="UTF-8"?>
               <feed  ${this.getNamespaceDeclarations()}  >
@@ -187,10 +199,10 @@ export default class Catalog {
   // carries the feed's other parameters and the type of the feed's self link.
   private static makePagingLinks(
     params: CatalogParams,
+    page: number,
     baseUrl: string,
     hasMore: boolean
   ): string {
-    const page = params.page ?? 1;
     const hrefForPage = (n: number) =>
       baseUrl + this.GetParamsForHref({ ...params, page: n }, "?");
     let links = `<link rel="first" href="${hrefForPage(1)}" ${kOpdsNavigationTypeAttribute}/>`;
@@ -309,43 +321,45 @@ export default class Catalog {
     baseUrl: string
   ): Promise<string> {
     const languages = await parseServer.getLanguages();
+    const collator = new Intl.Collator("en-US", { sensitivity: "base" });
     const sortedByName = languages.sort((a: any, b: any) => {
       // enhance: need some way to sort by lang.usageCount and then below, when we drop all but
       // the 1st occurrence of the iso, choose the spelling that is most common
-      return a.name
-        .toLocaleLowerCase("en-US")
-        .localeCompare(b.name.toLocaleLowerCase("en-US"), "en-US", {
-          sensitivity: "base",
-        });
+      return collator.compare(
+        a.name.toLocaleLowerCase("en-US"),
+        b.name.toLocaleLowerCase("en-US")
+      );
     });
 
-    const ofInterest = sortedByName;
-    //ofInterest = ofInterest.filter((lang) => lang.isoCode === "fr"); // <-- use this when debugging
-
     // the Parse Server `languages` table has duplicate language entries (I think every time someone writes out a new way to spell the language name?)
-    const consolidatedLanguages: any[] = [];
-    ofInterest.forEach((l: any) => {
-      let index = consolidatedLanguages.findIndex(
-        (e) => e.isoCode === l.isoCode
-      );
-      if (index < 0) {
+    // A Map keeps the languages in the order each isoCode is first seen.
+    const consolidatedLanguages = new Map<string, any>();
+    sortedByName.forEach((l: any) => {
+      let consolidated = consolidatedLanguages.get(l.isoCode);
+      if (!consolidated) {
         // first time we've seen a language with this isoCode
         l.largestUsageFoundSoFar = l.usageCount;
-        index = consolidatedLanguages.push(l) - 1;
+        consolidated = l;
+        consolidatedLanguages.set(l.isoCode, l);
       } else {
         // we've seen this before, so add our usage Count
-        consolidatedLanguages[index].usageCount =
-          consolidatedLanguages[index].usageCount + l.usageCount;
+        consolidated.usageCount = consolidated.usageCount + l.usageCount;
       }
       // For the title of the link, we pick the name that has the most books.
       // E.g., for better or worse, we end up with "French" instead of "Français" or "français".
-      if (consolidatedLanguages[index].largestUsageFoundSoFar < l.usageCount) {
-        consolidatedLanguages[index].largestUsageFoundSoFar = l.usageCount;
-        consolidatedLanguages[index].name = l.name;
+      if (consolidated.largestUsageFoundSoFar < l.usageCount) {
+        consolidated.largestUsageFoundSoFar = l.usageCount;
+        consolidated.name = l.name;
       }
     });
 
-    const links = consolidatedLanguages
+    // a facet starts a different feed at its first page; it also drops the tag, as it always has
+    const otherParams = this.GetParamsForHref(params, "&", [
+      "lang",
+      "tag",
+      "page",
+    ]);
+    const links = [...consolidatedLanguages.values()]
       .map(
         // NB count="${lang.usageCount}" is tempting, but it will confuse people because that count is
         // the total number of book records, which will be greater than the number of entries we actually
@@ -354,15 +368,7 @@ export default class Catalog {
         (lang) => `<link rel="http://opds-spec.org/facet"
                       iso="${lang.isoCode}"
                       href="${
-                        baseUrl +
-                        ("?lang=" + lang.isoCode) +
-                        // a facet starts a different feed at its first page;
-                        // it also drops the tag, as it always has
-                        this.GetParamsForHref(params, "&", [
-                          "lang",
-                          "tag",
-                          "page",
-                        ])
+                        baseUrl + ("?lang=" + lang.isoCode) + otherParams
                       }"
                       atMost="${lang.usageCount}"
                       title="${lang.name}"
@@ -382,10 +388,10 @@ export default class Catalog {
   private static async getEntries(
     parseServer: BloomParseServer,
     params: CatalogParams,
+    page: number,
     embargoDays: number,
     apiBaseUrl: string
   ): Promise<{ entries: string; hasMore: boolean }> {
-    const page = params.page ?? 1;
     // Ask for one book more than a page holds: if it comes back, there is a next page.
     const books = await parseServer.getBooksForCatalog(
       params.lang,

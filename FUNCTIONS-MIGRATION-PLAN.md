@@ -341,11 +341,19 @@ same daily 22:30 UTC schedule — but the port changed several things:
     helps repeat fetches by the same client);
   - edge caching of feed responses in the worker (short TTL; cache only 200s);
   - rate limiting, and/or requiring an API account for every request.
+
+  The chosen design (not built yet; the "Phase 1 plan" in the BL-17460 discussion doc): the
+  function will write each `/v1/fs` download link with a placeholder for a token, the worker
+  will cache each feed page in that form for an hour, shared by all accounts, and on each
+  response it will put in one token for the requesting account (account id, an expiry at
+  midnight UTC 7 days out, and an HMAC with a secret only the worker holds). On each download
+  the worker will check the token, count the download against that account, and let a valid
+  token past bot rule A. Thumbnail links stay unsigned.
 - Status: **implemented, not routed** (`supabase/functions/opds/`, BL-17460). XML generation,
   book filtering, and api-account gating are ported verbatim (the `entities` npm dependency
   replaced by an equivalent local `encodeXML`). Links use the public URL that the worker passes
   in `X-Bloom-Public-Url`. Unlike Azure, acquisition feeds are paged in the Parse query
-  (`page=`, 1-based; `OPDS_PAGE_SIZE` = 500 entries, ordered by `objectId`) with RFC 5005
+  (`page=`, 1-based; `OPDS_PAGE_SIZE` = 500 entries, ordered by title, then `objectId`) with RFC 5005
   `first`/`previous`/`next` links, so one request never loads a whole language. Neither
   wrangler environment lists `opds` in `SUPABASE_FUNCTIONS` yet: production cutover waits for
   the worker's edge cache of feed pages and its per-account rate limits (the egress

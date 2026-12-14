@@ -547,15 +547,13 @@ export default class BloomParseServer {
     skip: number,
     limit: number
   ): Promise<any[]> {
-    let newestDate, newestDateString;
-    try {
-      newestDate = new Date(Date.now() - embargoDays * 24 * 60 * 60 * 1000);
-      // add one day to make sure we get all books from the last day (since we're using less than or equal to the truncated date)
-      newestDate.setDate(newestDate.getDate() + 1);
-      newestDateString = newestDate.toISOString().split("T")[0];
-    } catch (err) {
-      throw "Problem with embargo date handling: " + String(err);
-    }
+    // One day less than the embargo, to make sure we get all books from the
+    // last day (since we're using less than or equal to the truncated date).
+    const newestDateString = new Date(
+      Date.now() - (embargoDays - 1) * 24 * 60 * 60 * 1000
+    )
+      .toISOString()
+      .split("T")[0];
 
     const where: Record<string, unknown> = {
       inCirculation: true,
@@ -575,27 +573,12 @@ export default class BloomParseServer {
       where.tags = tag;
     }
 
-    const url = new URL(this.getParseTableUrl("books"));
-    url.searchParams.append("limit", String(limit));
-    url.searchParams.append("skip", String(skip));
-    url.searchParams.append("order", "title,objectId");
-    url.searchParams.append("include", "uploader,langPointers");
-    url.searchParams.append("where", JSON.stringify(where));
-
-    const response = await fetch(url.toString(), {
-      headers: {
-        "X-Parse-Application-Id": this.getParseAppId(),
-      },
-    });
-
-    if (!response.ok) {
-      throw new Error(
-        `Failed to get books for catalog: ${response.statusText}`
-      );
-    }
-
-    const data = await response.json();
-    return data.results;
+    const { books } = await this.getBooks(
+      JSON.stringify(where),
+      ["langPointers"],
+      { limit, skip, order: "title,objectId" }
+    );
+    return books;
   }
 
   // Get an object containing the data from the apiAccount table row with the

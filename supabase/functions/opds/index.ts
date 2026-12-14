@@ -37,8 +37,9 @@ Deno.serve(async (req: Request) => {
     );
   }
 
-  if (publicUrl.searchParams.has("page")) {
-    const page = parsePageParam(publicUrl.searchParams.get("page"));
+  const pageParam = publicUrl.searchParams.get("page");
+  if (pageParam !== null) {
+    const page = parsePageParam(pageParam);
     if (page === undefined) {
       return new Response(
         "page must be a whole number from 1 up (the first page is 1)",

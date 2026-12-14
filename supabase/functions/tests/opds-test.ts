@@ -401,7 +401,11 @@ testRequiringSecrets({
 
 // --- paging (offline: a fake Parse server answers the catalog's queries) ---
 
-import { OPDS_PAGE_SIZE, parsePageParam } from "../opds/catalog.ts";
+import {
+  getApiBaseUrl,
+  OPDS_PAGE_SIZE,
+  parsePageParam,
+} from "../opds/catalog.ts";
 
 // Enough books for two full pages and a partial third. Titles repeat (every
 // tenth book shares one), so an order by title alone would leave ties.
@@ -416,17 +420,19 @@ const kFakeBooks = Array.from({ length: kFakeBookCount }, (_, i) => {
   return book;
 });
 
-// Stands in for Parse's books and language queries while `fn` runs. Like
+// Stands in for Parse's books and language queries while `fn` runs, with
+// `books` as the books table (by default kFakeBooks). Like
 // MongoDB, it sorts by the keys in `order` and breaks remaining ties in an
 // arbitrary order that differs from one query to the next, so a page order
-// that is not unique shows up as repeated or missing books. Returns the URLs
-// of the books queries it answered.
+// that is not unique shows up as repeated or missing books. Returns the
+// parameters of the books queries it answered (Parse's POST-as-GET body).
 async function withFakeParse(
-  fn: () => Promise<void>
-): Promise<URL[]> {
-  const bookQueries: URL[] = [];
+  fn: () => Promise<void>,
+  books: any[] = kFakeBooks
+): Promise<Record<string, any>[]> {
+  const bookQueries: Record<string, any>[] = [];
   const realFetch = globalThis.fetch;
-  globalThis.fetch = ((input: string | URL | Request) => {
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.pathname.endsWith("/classes/language")) {
       return Promise.resolve(Response.json({ results: [] }));
@@ -434,11 +440,12 @@ async function withFakeParse(
     if (!url.pathname.endsWith("/classes/books")) {
       throw new Error(`unexpected fetch in a paging test: ${url}`);
     }
-    bookQueries.push(url);
-    const keys = (url.searchParams.get("order") ?? "")
+    const query = JSON.parse(String(init?.body));
+    bookQueries.push(query);
+    const keys = String(query.order ?? "")
       .split(",")
-      .filter((k) => k);
-    const shuffled = kFakeBooks
+      .filter((k: string) => k);
+    const shuffled = books
       .map((book) => ({ book, tieBreak: Math.random() }))
       .sort((a, b) => a.tieBreak - b.tieBreak)
       .map((x) => x.book);
@@ -449,8 +456,8 @@ async function withFakeParse(
       }
       return 0;
     });
-    const skip = Number(url.searchParams.get("skip") ?? 0);
-    const limit = Number(url.searchParams.get("limit") ?? 100);
+    const skip = Number(query.skip ?? 0);
+    const limit = Number(query.limit ?? 100);
     return Promise.resolve(
       Response.json({ results: sorted.slice(skip, skip + limit) })
     );
@@ -504,14 +511,10 @@ Deno.test("opds - paging: pages hold at most OPDS_PAGE_SIZE books, in order, eac
 
   // The paging is done in the Parse query, never by loading every book.
   assertEquals(
-    queries.map((q) => [
-      q.searchParams.get("skip"),
-      q.searchParams.get("limit"),
-      q.searchParams.get("order"),
-    ]),
+    queries.map((q) => [q.skip, q.limit, q.order]),
     [1, 2, 3].map((page) => [
-      String((page - 1) * OPDS_PAGE_SIZE),
-      String(OPDS_PAGE_SIZE + 1),
+      (page - 1) * OPDS_PAGE_SIZE,
+      OPDS_PAGE_SIZE + 1,
       "title,objectId",
     ])
   );
@@ -545,17 +548,10 @@ Deno.test("opds - paging: next only while more remain, previous after the first 
 });
 
 Deno.test("opds - paging: a feed that fits on one page has no next or previous", async () => {
-  const realLength = kFakeBooks.length;
-  const removed = kFakeBooks.splice(OPDS_PAGE_SIZE); // exactly one full page
   let xml = "";
-  try {
-    await withFakeParse(async () => {
-      xml = await getPage({ lang: "en" });
-    });
-  } finally {
-    kFakeBooks.push(...removed);
-  }
-  assertEquals(kFakeBooks.length, realLength);
+  await withFakeParse(async () => {
+    xml = await getPage({ lang: "en" });
+  }, kFakeBooks.slice(0, OPDS_PAGE_SIZE)); // exactly one full page
   assertEquals(entryIds(xml).length, OPDS_PAGE_SIZE);
   assertEquals(linkHref(xml, "next"), undefined);
   assertEquals(linkHref(xml, "previous"), undefined);
@@ -622,8 +618,22 @@ Deno.test("opds - paging: the root and the language list are not paged", async (
 Deno.test("opds - paging: parsePageParam accepts only whole numbers from 1", () => {
   assertEquals(parsePageParam("1"), 1);
   assertEquals(parsePageParam(" 12 "), 12);
-  assertEquals(parsePageParam(null), undefined);
   for (const bad of ["", "0", "-1", "1.5", "two", "1e3", "99999999999999999999"]) {
     assertEquals(parsePageParam(bad), undefined, `"${bad}"`);
   }
+});
+
+Deno.test("opds - fs links are based on the feed URL up to /v1, else on the public API", () => {
+  assertEquals(
+    getApiBaseUrl("https://api.bloomlibrary.org/v1/opds"),
+    "https://api.bloomlibrary.org/v1"
+  );
+  assertEquals(
+    getApiBaseUrl("http://127.0.0.1:54321/functions/v1/opds"),
+    "http://127.0.0.1:54321/functions/v1"
+  );
+  // a direct call, not through the worker: the edge runtime's path is just /opds
+  assertEquals(getApiBaseUrl("http://localhost:8000/opds"), "https://api.bloomlibrary.org/v1");
+  // "v1" inside another segment is not the API version
+  assertEquals(getApiBaseUrl("https://hostv1.example.org/opds"), "https://api.bloomlibrary.org/v1");
 });
