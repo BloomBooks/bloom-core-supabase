@@ -419,7 +419,7 @@ export default class BloomParseServer {
     return await this.createLanguage(langJson);
   }
 
-  // Get one page of the books in circulation that fit the current parameters:
+  // Get one page of the books that fit the current parameters:
   // the `limit` books after the first `skip`, in an order that is the same on
   // every request (title, then the unique objectId), so that consecutive pages
   // neither repeat nor skip a book. The paging is done by Parse so that no
@@ -444,8 +444,6 @@ export default class BloomParseServer {
 
     const where: Record<string, unknown> = {
       ...(conditions.length ? { $and: conditions } : {}),
-      inCirculation: true,
-      draft: false,
       createdAt: { $lte: { __type: "Date", iso: newestDateString } },
     };
 

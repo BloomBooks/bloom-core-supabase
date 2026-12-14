@@ -23,13 +23,11 @@ const kJudges = ["user", "librarian", "harvester"];
 // The "book: any" argument found in many of these methods contains the complete parse books table
 // data for one book, with uploader and langPointers fully dereferenced.
 export default class BookEntry {
-  // Generate an OPDS entry for the given book if one is desired and return it as a string with an
-  // XML <entry> element.  If the book should not have an OPDS entry (because of no published
-  // artifacts or some other reason), then an empty string is returned.
-  // Note that the list of books has already been filtered for inCirculation being true and
-  // for desiredLang being listed in book.langPointers, so those values do not need to be checked
-  // in this code. The checks below are the reference that getCatalogConditions must match: the
-  // tests compare the books the two keep.
+  // Generate an OPDS entry for the given book and return it as a string with an XML <entry>
+  // element. Which books a feed lists is decided by the catalog's query (getCatalogConditions);
+  // a book that the feed should not list still gets its entry here, with an error in the log.
+  // The one exception is a book whose files are in no known bucket: with no URL to link to, it
+  // gets an empty string.
   public static getOpdsEntryForBook(
     book: any,
     epubOnly: boolean,
@@ -38,46 +36,11 @@ export default class BookEntry {
     env?: Environment,
     apiBaseUrl: string = DefaultApiBaseUrl
   ): string {
-    // these will be excluded by the query, so just being double safe
-    if (book.draft) {
-      return "<!-- omitting a book because it is in DRAFT -->";
-    }
-    // these will be excluded by the query, so just being double safe
-    if (book.inCirculation === false) {
-      return "<!-- omitting a book because it is out of circulation -->";
-    }
-
-    // filter on internet restrictions
-    if (book.internetLimits) {
-      // Some country's laws don't allow export/translation of their cultural stories,
-      // so play it ultrasafe.  We don't have any idea where the request is coming from,
-      // so we don't know if the restriction applies (if it is a restriction on distribution
-      // of published artifacts).  So we assume that books which have this value set should
-      // always be omitted from public catalogs.  If we start getting an expanded set of
-      // specific restrictions, we may look at whether only individual artifacts are affected
-      // instead of the entire book entry.
-      return "<!-- omitting a book because of country restrictions -->";
-    }
-    // librarian needs to approve it first
-    if (book.tags && book.tags.indexOf("system:Incoming") > -1) {
-      return "<!-- omitting a book because it is awaiting site policy review -->";
-    }
-    // If the book hasn't been harvested, don't bother showing the book.
-    if (book.harvestState !== "Done") {
-      return "<!-- omitting a book because of harvest state -->";
-    }
-
-    if (epubOnly) {
-      // we're only showing books that have an epub available
-      if (!BookEntry.shouldWeIncludeLink(book, "epub", false)) {
-        // If the ePUB artifact shouldn't be shown, don't generate a book entry for an ePUB catalog.
-        return "<!-- omitting a book because of artifact settings -->";
-      }
-      if (desiredLang && BookEntry.getEpubLanguage(book) !== desiredLang) {
-        // If a language was asked for and the ePUB appears not to be in it, don't generate a
-        // book entry for an ePUB catalog. A feed with no language (a tag feed) takes any ePUB.
-        return "<!-- omitting a book because of language requested vs. language available -->";
-      }
+    const reason = BookEntry.getReasonToLeaveOut(book, epubOnly, desiredLang);
+    if (reason) {
+      console.error(
+        `opds: the catalog query returned book ${book.objectId}, which the feed should leave out: ${reason}`
+      );
     }
 
     let entry = `<entry>`;
@@ -113,9 +76,9 @@ export default class BookEntry {
 
     entry = entry + BookEntry.getLanguageFields(book, epubOnly, desiredLang);
     const links = BookEntry.getLinkElements(book, referrerTag, env, apiBaseUrl);
-    if (!links || links.length == 0) {
-      // An entry without any links is rather useless, and can mess up clients
-      // (It's also probably not valid according to the OPDS standard.)
+    if (links.length == 0) {
+      // only a book in no known bucket has no links. An entry without any links is
+      // useless, can mess up clients, and is probably not valid OPDS.
       return "";
     }
 
@@ -126,23 +89,60 @@ export default class BookEntry {
     return entry + `</entry>`;
   }
 
+  // Why a feed (ePUB-only or not, in desiredLang or in any language) should
+  // not list this book, or undefined when it should. This is the rule that
+  // getCatalogConditions puts in the query, one book at a time: change the two
+  // together. The tests compare them.
+  public static getReasonToLeaveOut(
+    book: any,
+    epubOnly: boolean,
+    desiredLang: string | undefined
+  ): string | undefined {
+    if (book.draft !== false) return "it is in DRAFT";
+    if (book.inCirculation !== true) return "it is out of circulation";
+    // Some country's laws don't allow export/translation of their cultural stories,
+    // so play it ultrasafe.  We don't have any idea where the request is coming from,
+    // so we don't know if the restriction applies (if it is a restriction on distribution
+    // of published artifacts).  So we assume that books which have this value set should
+    // always be omitted from public catalogs.
+    if (book.internetLimits) return "it has country restrictions";
+    // librarian needs to approve it first
+    if (book.tags && book.tags.indexOf("system:Incoming") > -1) {
+      return "it is awaiting site policy review";
+    }
+    if (book.harvestState !== "Done") return "its harvest is not done";
+    if (!getUploadBaseUrl(book)) return "its files are in no known bucket";
+    if (epubOnly) {
+      if (!BookEntry.shouldWeIncludeLink(book, "epub", false)) {
+        return "its ePUB is not to be shown";
+      }
+      // a feed with no language (a tag feed) takes any ePUB
+      if (desiredLang && BookEntry.getEpubLanguage(book) !== desiredLang) {
+        return "its ePUB is in another language";
+      }
+    }
+    return undefined;
+  }
+
   // Parse query conditions, all of which a book must meet, that keep exactly
-  // the books getOpdsEntryForBook makes an entry for, so that the feed's
-  // paging counts only those books and every page but the last is full. They
-  // are getOpdsEntryForBook's checks written as a Parse `where`: change the
-  // two together. (The feed's query itself picks the language or tag and
-  // leaves out drafts and books out of circulation.)
+  // the books the feed lists, so that the feed's paging counts only those
+  // books and every page but the last is full. They are getReasonToLeaveOut
+  // written as a Parse `where`: change the two together. (The feed's query
+  // itself picks the language or tag, and leaves out books still under the
+  // embargo.)
   public static getCatalogConditions(
     epubOnly: boolean,
     desiredLang: string | undefined
   ): Record<string, unknown>[] {
     const conditions: Record<string, unknown>[] = [
+      { draft: false },
+      { inCirculation: true },
       // internetLimits is unset, or holds a value that is not truthy (in
       // Parse's MongoDB, a null in $in matches a missing field too)
       { internetLimits: { $in: [null, false, 0, ""] } },
       { tags: { $nin: ["system:Incoming"] } },
       { harvestState: "Done" },
-      // getLinkElements finds the book's files
+      // the book's files are in a known bucket (getReasonToLeaveOut)
       { baseUrl: { $regex: kUploadBucketBaseUrlPattern } },
     ];
     if (epubOnly) {

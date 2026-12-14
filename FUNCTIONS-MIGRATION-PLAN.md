@@ -350,8 +350,8 @@ same daily 22:30 UTC schedule — but the port changed several things:
   midnight UTC 7 days out, and an HMAC with a secret only the worker holds). On each download
   the worker will check the token, count the download against that account, and let a valid
   token past bot rule A. Thumbnail links stay unsigned.
-- Status: **implemented, routed on staging only** (`supabase/functions/opds/`, BL-17460). XML generation,
-  book filtering, and api-account gating are ported verbatim (the `entities` npm dependency
+- Status: **implemented, routed on staging only** (`supabase/functions/opds/`, BL-17460). XML generation
+  and api-account gating are ported verbatim (the `entities` npm dependency
   replaced by the shared `escapeMarkup`, which leaves non-ASCII characters as UTF-8). Unlike
   Azure, an unknown `src=` gets a 400 instead of silently meaning production, and four Azure
   feed bugs are fixed: a tag-only ePUB feed takes any ePUB (Azure's is always empty), the account
@@ -361,9 +361,11 @@ same daily 22:30 UTC schedule — but the port changed several things:
   or `tag=` holding `"&<` gives a valid feed (Azure answered 500). Links use the public URL that the worker passes
   in `X-Bloom-Public-Url`. Acquisition feeds can be paged in the Parse query (`page=`, 1-based,
   ordered by title, then `objectId`) with RFC 5005 `first`/`previous`/`next` links. The query
-  holds every check that decides whether a book gets an entry (`BookEntry.getCatalogConditions`:
-  harvested, not restricted, not awaiting review, files in a known bucket, and for an ePUB feed an
-  ePUB to show in the feed's language), so every page but the last is full; otherwise a language
+  alone decides which books a feed lists (`BookEntry.getCatalogConditions`: not a draft, in
+  circulation, harvested, not restricted, not awaiting review, files in a known bucket, and for an
+  ePUB feed an ePUB to show in the feed's language), so every page but the last is full; a book
+  that the query should have left out still gets its entry, with an
+  `opds: the catalog query returned book …` error in the log; otherwise a language
   with few ePUBs in it, such as Tok Pisin, gets empty pages. The page size
   comes from the `OPDS_PAGE_SIZE` environment variable, 500 when it is unset; a value that is not a
   positive whole number also gives 500, with a warning in the log. Production sets 100000, the
