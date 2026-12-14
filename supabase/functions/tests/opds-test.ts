@@ -428,7 +428,10 @@ import {
 
 // Enough books for two full pages and a partial third. Titles repeat (every
 // tenth book shares one), so an order by title alone would leave ties.
-const kFakeBookCount = OPDS_PAGE_SIZE * 2 + 7;
+// The paging tests page with this size; production uses OPDS_PAGE_SIZE.
+const kTestPageSize = 50;
+
+const kFakeBookCount = kTestPageSize * 2 + 7;
 const kFakeBooks = Array.from({ length: kFakeBookCount }, (_, i) => {
   const book = makeTestBook();
   // objectIds that do not sort the same way as the books were made
@@ -504,7 +507,10 @@ async function withFakeParse(
 async function getPage(params: Record<string, unknown>): Promise<string> {
   return await Catalog.getCatalog(
     "https://example.org/v1/opds",
-    params as any
+    params as any,
+    undefined,
+    false,
+    kTestPageSize
   );
 }
 
@@ -517,7 +523,7 @@ function linkHref(xml: string, rel: string): string | undefined {
   return match ? match[1] : undefined;
 }
 
-Deno.test("opds - paging: pages hold at most OPDS_PAGE_SIZE books, in order, each book once", async () => {
+Deno.test("opds - paging: pages hold at most the page size of books, in order, each book once", async () => {
   const pages: string[] = [];
   const queries = await withFakeParse(async () => {
     for (let page = 1; page <= 3; page++) {
@@ -527,7 +533,7 @@ Deno.test("opds - paging: pages hold at most OPDS_PAGE_SIZE books, in order, eac
 
   assertEquals(
     pages.map((xml) => entryIds(xml).length),
-    [OPDS_PAGE_SIZE, OPDS_PAGE_SIZE, 7]
+    [kTestPageSize, kTestPageSize, 7]
   );
   // Page 2 starts where page 1 ended, and the pages together are every
   // book exactly once, in title-then-objectId order.
@@ -544,8 +550,8 @@ Deno.test("opds - paging: pages hold at most OPDS_PAGE_SIZE books, in order, eac
   assertEquals(
     queries.map((q) => [q.skip, q.limit, q.order]),
     [1, 2, 3].map((page) => [
-      (page - 1) * OPDS_PAGE_SIZE,
-      OPDS_PAGE_SIZE + 1,
+      (page - 1) * kTestPageSize,
+      kTestPageSize + 1,
       "title,objectId",
     ])
   );
@@ -582,8 +588,8 @@ Deno.test("opds - paging: a feed that fits on one page has no next or previous",
   let xml = "";
   await withFakeParse(async () => {
     xml = await getPage({ lang: "en" });
-  }, { books: kFakeBooks.slice(0, OPDS_PAGE_SIZE) }); // exactly one full page
-  assertEquals(entryIds(xml).length, OPDS_PAGE_SIZE);
+  }, { books: kFakeBooks.slice(0, kTestPageSize) }); // exactly one full page
+  assertEquals(entryIds(xml).length, kTestPageSize);
   assertEquals(linkHref(xml, "next"), undefined);
   assertEquals(linkHref(xml, "previous"), undefined);
   assertEquals(linkHref(xml, "first"), "https://example.org/v1/opds?lang=en");
@@ -860,4 +866,24 @@ Deno.test("opds - the root's 'All books' link drops the ePUB filter", async () =
   const allBooks = subsection("All books organized by language");
   assertStringIncludes(allBooks, "organizeby=language");
   assert(!allBooks.includes("epub="), allBooks);
+});
+
+Deno.test("opds - paging: by default a feed is not split, so every book is on page 1", async () => {
+  // more books than the 500 a page is planned to hold later
+  const books = Array.from({ length: 1234 }, (_, i) => {
+    const book = makeTestBook();
+    book.objectId = `big${String(i).padStart(5, "0")}`;
+    book.bookInstanceId = `instance-${book.objectId}`;
+    return book;
+  });
+  let xml = "";
+  const queries = await withFakeParse(async () => {
+    xml = await Catalog.getCatalog("https://example.org/v1/opds", { lang: "en" } as any);
+  }, { books });
+  assertEquals(entryIds(xml).length, books.length);
+  assertEquals(linkHref(xml, "next"), undefined);
+  assertEquals(
+    queries.map((q) => [q.skip, q.limit]),
+    [[0, OPDS_PAGE_SIZE + 1]]
+  );
 });

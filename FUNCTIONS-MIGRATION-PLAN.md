@@ -356,9 +356,12 @@ same daily 22:30 UTC schedule — but the port changed several things:
   feed bugs are fixed: a tag-only ePUB feed takes any ePUB (Azure's is always empty), the account
   comments hold no `--`, language facets escape their names, and the root's "All books" link drops
   `epub=true`. Links use the public URL that the worker passes
-  in `X-Bloom-Public-Url`. Unlike Azure, acquisition feeds are paged in the Parse query
-  (`page=`, 1-based; `OPDS_PAGE_SIZE` = 500 entries, ordered by title, then `objectId`) with RFC 5005
-  `first`/`previous`/`next` links, so one request never loads a whole language. Neither
+  in `X-Bloom-Public-Url`. Acquisition feeds can be paged in the Parse query (`page=`, 1-based,
+  ordered by title, then `objectId`) with RFC 5005 `first`/`previous`/`next` links. For the first
+  deploy, `OPDS_PAGE_SIZE` is 100,000, the limit of Azure's catalog query, so no feed is split
+  and a client that does not follow `next` links sees no change. It will drop to 500, so that one
+  request never loads a whole language, once the api key holders have been told to follow `next`
+  links. Neither
   wrangler environment lists `opds` in `SUPABASE_FUNCTIONS` yet: production cutover waits for
   the worker's edge cache of feed pages and its per-account rate limits (the egress
   prerequisite below), and the output diff against Azure (`lang`/`tag`/`epub`/`src` matrix)

@@ -14,8 +14,10 @@ const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-ca
 // bounds the Parse load and the response size of one request. A page can hold
 // fewer entries than this, because BookEntry leaves out some of the books that
 // the query returns (unharvested, restricted, no ePUB in an ePUB feed...).
-// Partners consume these feeds, so tell them before making this smaller.
-export const OPDS_PAGE_SIZE = 500;
+// For now this is the limit of Azure's catalog query, so that no feed is split
+// and a client that does not follow "next" links sees every book. It will drop
+// to 500 once the api key holders have been told to follow "next" links.
+export const OPDS_PAGE_SIZE = 100000;
 
 // The base for the fs links we generate, e.g. "https://api.bloomlibrary.org/v1":
 // the feed's URL up to its "/v1" path segment. A request that did not come
@@ -65,7 +67,9 @@ export default class Catalog {
     baseUrl: string,
     params: CatalogParams,
     apiAccount?: ApiAccount,
-    skipServerElementsForFastTesting?: boolean
+    skipServerElementsForFastTesting?: boolean,
+    // for tests, which page with a small size
+    pageSize: number = OPDS_PAGE_SIZE
   ): Promise<string> {
     const parseServer = new BloomParseServer(params.src ?? DefaultEnvironment);
 
@@ -107,7 +111,8 @@ export default class Catalog {
             params,
             page,
             this.getEmbargoDays(apiAccount),
-            getApiBaseUrl(baseUrl)
+            getApiBaseUrl(baseUrl),
+            pageSize
           )
         : undefined,
     ]);
@@ -383,19 +388,20 @@ export default class Catalog {
     params: CatalogParams,
     page: number,
     embargoDays: number,
-    apiBaseUrl: string
+    apiBaseUrl: string,
+    pageSize: number
   ): Promise<{ entries: string; hasMore: boolean }> {
     // Ask for one book more than a page holds: if it comes back, there is a next page.
     const books = await parseServer.getBooksForCatalog(
       params.lang,
       params.tag,
       embargoDays,
-      (page - 1) * OPDS_PAGE_SIZE,
-      OPDS_PAGE_SIZE + 1
+      (page - 1) * pageSize,
+      pageSize + 1
     );
-    const hasMore = books.length > OPDS_PAGE_SIZE;
+    const hasMore = books.length > pageSize;
     const entries = books
-      .slice(0, OPDS_PAGE_SIZE)
+      .slice(0, pageSize)
       .map((book) =>
         BookEntry.getOpdsEntryForBook(
           book,
