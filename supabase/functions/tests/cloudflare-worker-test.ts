@@ -526,6 +526,7 @@ Deno.test({
         async (run) => {
           await run.get("/v1/social?bookId=x");
           await run.get("/v1/subscriptionInfo/x");
+          await run.get("/v1/opds?lang=en");
           hosts = run.calls.map((call) => new URL(call.url).hostname);
         },
         { ORIGIN_HOST: "azure.example.net", SUPABASE_FUNCTIONS: functions }
@@ -533,16 +534,17 @@ Deno.test({
       return hosts;
     };
 
-    // Production's list keeps subscriptionInfo on Azure.
+    // Production's list keeps subscriptionInfo and opds on Azure.
     assertEquals(await destinations(["fs", "social"]), [
       kSupabaseHost,
       "azure.example.net",
+      "azure.example.net",
     ]);
-    // Staging's list sends both to Supabase.
-    assertEquals(await destinations(["fs", "social", "subscriptionInfo"]), [
-      kSupabaseHost,
-      kSupabaseHost,
-    ]);
+    // Staging's list sends all three to Supabase.
+    assertEquals(
+      await destinations(["fs", "social", "subscriptionInfo", "opds"]),
+      [kSupabaseHost, kSupabaseHost, kSupabaseHost]
+    );
     // Without the list, the worker fails rather than sending everything to Azure.
     for (const missing of [undefined, "fs,social"]) {
       await assertRejects(() => destinations(missing), Error, "SUPABASE_FUNCTIONS");

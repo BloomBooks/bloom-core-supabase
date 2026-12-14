@@ -1,4 +1,6 @@
-import { getPublicUrl } from "../_shared/utils.ts";
+// (The Azure version interpolated raw values; escapeMarkup prevents HTML
+// injection via the title/description/img parameters.)
+import { escapeMarkup, getPublicUrl } from "../_shared/utils.ts";
 
 // Generates an HTML page containing OpenGraph metadata so that social media sites
 // (Facebook, etc.) show a proper preview when someone shares a Bloom Library link.
@@ -105,17 +107,6 @@ export function isAllowedLink(linkUrl: string | undefined | null): boolean {
   }
 }
 
-// Escape a value for interpolation into HTML text or a double-quoted attribute.
-// (The Azure version interpolated raw values; escaping prevents HTML injection
-// via the title/description/img parameters without changing legitimate output.)
-export function escapeHtml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
 // Produce a javascript string literal that is safe to embed inside a <script> element.
 function jsStringLiteral(value: string): string {
   return JSON.stringify(value).replace(/</g, "\\u003c");
@@ -137,7 +128,7 @@ export function createLinkHtml(
         <meta charset="utf-8" />
         <meta
             property="og:title"
-            content="${escapeHtml(title)}"
+            content="${escapeMarkup(title)}"
         />
         <meta property="og:type" content="website" />` +
     // og:image:width and og:image:height reserve space for the image until it can be loaded.  If
@@ -152,15 +143,15 @@ export function createLinkHtml(
       ? `
         <meta
           property = "og:image"
-          content = "${escapeHtml(imgUrl)}"
+          content = "${escapeMarkup(imgUrl)}"
         />
-        <meta property="og:image:width" content = "${escapeHtml(imgWidth)}" />
-        <meta property="og:image:height" content = "${escapeHtml(imgHeight)}" />`
+        <meta property="og:image:width" content = "${escapeMarkup(imgWidth)}" />
+        <meta property="og:image:height" content = "${escapeMarkup(imgHeight)}" />`
       : "") +
     `
         <meta
             property="og:description"
-            content="${escapeHtml(
+            content="${escapeMarkup(
               description ||
                 "Bloom makes it easy to create simple books and translate them into multiple languages."
             )}"
@@ -172,7 +163,7 @@ export function createLinkHtml(
     `
         <meta
             property="og:url"
-            content="${escapeHtml(originalUrl)}"
+            content="${escapeMarkup(originalUrl)}"
         />` +
     // og:site_name is called "optional" and "generally recommended" by https://ogp.me.  og:site_name
     // is described thusly: "If your object is part of a larger web site, the name which should be
@@ -183,7 +174,7 @@ export function createLinkHtml(
             property="og:site_name"
             content="bloomlibrary.org"
         />
-        <title>${escapeHtml(title)}</title>` +
+        <title>${escapeMarkup(title)}</title>` +
     // When the user clicks on a link that generates this HTML (or finds a way to navigate to it directly),
     // we want them to end up at linkUrl which will usually be a book or page on bloomlibrary.org.  When
     // displayed, this script causes this HTML content to be totally replaced without any trace left behind.

@@ -329,7 +329,8 @@ same daily 22:30 UTC schedule — but the port changed several things:
 - Risk is the **external contract**: OPDS partners consume this XML with their own parsers.
   Mitigate with byte-level diffing of old vs. new output across a matrix of
   `lang`/`tag`/`epub`/`src` parameters before cutover.
-- Needs `BLOOM_PARSE_CATALOG_SERVICE_PASSWORD` (+ unit-test API-account id for tests).
+- Needs `BLOOM_PARSE_CATALOG_SERVICE_PASSWORD` (+ unit-test API-account id for tests), and
+  `OPDS_PAGE_SIZE=100000` on production only (see the §4 secrets checklist).
 - **Egress — a cutover prerequisite** (see [§4 Supabase egress and invocation budget](#supabase-egress-and-invocation-budget)).
   OPDS is the riskiest remaining function for egress. Its responses average **~370 KB**, it
   served 3.8 GB in 30 days (worst day 1.2 GB, a crawl on 2026-10-21), and its traffic is mostly
@@ -341,6 +342,39 @@ same daily 22:30 UTC schedule — but the port changed several things:
     helps repeat fetches by the same client);
   - edge caching of feed responses in the worker (short TTL; cache only 200s);
   - rate limiting, and/or requiring an API account for every request.
+
+  The chosen design (not built yet; the "Phase 1 plan" in the BL-17460 discussion doc): the
+  function will write each `/v1/fs` download link with a placeholder for a token, the worker
+  will cache each feed page in that form for an hour, shared by all accounts, and on each
+  response it will put in one token for the requesting account (account id, an expiry at
+  midnight UTC 7 days out, and an HMAC with a secret only the worker holds). On each download
+  the worker will check the token, count the download against that account, and let a valid
+  token past bot rule A. Thumbnail links stay unsigned.
+- Status: **implemented, routed on staging only** (`supabase/functions/opds/`, BL-17460). XML generation,
+  book filtering, and api-account gating are ported verbatim (the `entities` npm dependency
+  replaced by the shared `escapeMarkup`, which leaves non-ASCII characters as UTF-8). Unlike
+  Azure, an unknown `src=` gets a 400 instead of silently meaning production, and four Azure
+  feed bugs are fixed: a tag-only ePUB feed takes any ePUB (Azure's is always empty), the account
+  comments hold no `--`, language facets escape their names, and the root's "All books" link drops
+  `epub=true`. Links use the public URL that the worker passes
+  in `X-Bloom-Public-Url`. Acquisition feeds can be paged in the Parse query (`page=`, 1-based,
+  ordered by title, then `objectId`) with RFC 5005 `first`/`previous`/`next` links. The page size
+  comes from the `OPDS_PAGE_SIZE` environment variable, 500 when it is unset; a value that is not a
+  positive whole number also gives 500, with a warning in the log. Production sets 100000, the
+  limit of Azure's catalog query, so that no feed is split and a client that does not follow
+  `next` links sees no change; it will be unset, giving 500, once the api key holders have been
+  told to follow `next` links. Staging leaves it unset, so paging can be tested there. Each
+  function instance logs `opds: page size <n>` once, as it starts. Staging's
+  `SUPABASE_FUNCTIONS` lists `opds`, so `staging-api.bloomlibrary.org/v1/opds` reaches the
+  function; production's does not, so production stays on Azure until cutover, which waits for
+  the worker's edge cache of feed pages and its per-account rate limits (the egress
+  prerequisite below), and the output diff against Azure (`lang`/`tag`/`epub`/`src` matrix)
+  still needs to run on staging.
+- Cutover steps for `opds`, in order: set `OPDS_PAGE_SIZE=100000` on the production Supabase
+  project; request a production feed once through the function, then check its logs (Supabase
+  dashboard → Edge Functions → `opds` → Logs) for `opds: page size 100000`. A log line reading
+  500 means the variable is missing or bad, and production would split feeds: stop and fix it
+  before adding `opds` to production's `SUPABASE_FUNCTIONS`.
 
 ### Phase 5 — `stats` (read-only, adds the Postgres dependency)
 - Calls stored procedures in the analytics Postgres DB (read-only user), sometimes seeding a
@@ -467,7 +501,10 @@ api-spec, host/deploy config, READMEs — has been ported here or superseded):
   `api.bloomlibrary.org/v1/...`.
 - **Secrets:** each phase moves its secrets into Supabase project secrets (staging + prod) and
   GitHub Actions secrets for CI. Full inventory is in the Azure repo (`local.settings.json`
-  keys); map naming to the `BLOOM_*` convention started here.
+  keys); map naming to the `BLOOM_*` convention started here. Settings that differ between the
+  projects go in the same place:
+  - `OPDS_PAGE_SIZE` (not a secret): production `100000`; staging unset (500, so paging can be
+    tested there). See Phase 4.
 - **JWT:** each new public function needs `verify_jwt = false` in `supabase/config.toml`
   (or an explicit auth design if we ever want Supabase-native auth).
 - **Testing:** keep the ported Jest tests as Deno tests (pattern established in
@@ -555,7 +592,8 @@ operational, in this order:
    `common.mv_refresh_status()` SECURITY DEFINER function + the freshness watchdog are live and the
    Azure `dailyTimer` is disabled (see Phase 6 above). No `refresh_log` table was needed — the
    watchdog reads pg_cron's own run history through that function.
-7. **Provision production secrets** and repeat the per-function worker extension on
+7. **Provision production secrets** (including `OPDS_PAGE_SIZE=100000`, whose logged value
+   Phase 4's cutover steps check) and repeat the per-function worker extension on
    `api.bloomlibrary.org` (step 4's list).
 8. **Decommission** Azure per the checklist above.
 
@@ -574,7 +612,7 @@ replaced the 302 Redirect Rules (Phase 0.5).
 | Hostname / path | Mechanism | Destination | Notes |
 | --- | --- | --- | --- |
 | `api.bloomlibrary.org/v1/*` | Worker `bloom-api-router` — server-side **proxy** | the functions in production's `SUPABASE_FUNCTIONS` (`fs`, `social`) → `sekpsuviwfhzzznzrdgx.supabase.co` (prod Supabase); everything else falls through to the zone origin (Azure) | each worker's list is in [`cloudflare/wrangler.toml`](cloudflare/wrangler.toml); path rewritten `/v1/<fn>` → `/functions/v1/<fn>` in [`cloudflare/worker.js`](cloudflare/worker.js); for `fs` the worker follows the function's 302 and streams the file from S3 itself |
-| `staging-api.bloomlibrary.org/v1/*` | Worker `bloom-api-router-staging` — **proxy** | the functions in staging's `SUPABASE_FUNCTIONS` (`fs`, `social`, `subscriptionInfo`) → `mwatyhkxsprxgnkcbalq.supabase.co` (staging Supabase); everything else → Azure via `ORIGIN_HOST` | same script as production |
+| `staging-api.bloomlibrary.org/v1/*` | Worker `bloom-api-router-staging` — **proxy** | the functions in staging's `SUPABASE_FUNCTIONS` (`fs`, `social`, `subscriptionInfo`, `opds`) → `mwatyhkxsprxgnkcbalq.supabase.co` (staging Supabase); everything else → Azure via `ORIGIN_HOST` | same script as production |
 | `/v1/gateway/*` on both hosts above | answered by the Worker itself | the provider each service module names (Pixabay so far), with a key the worker holds | never reaches Supabase or Azure; see "The gateway" in `cloudflare/README.md` |
 | *(disabled)* Redirect Rules `supabase edge functions` / `... - staging` | **302** on `/v1/fs/*` | prod / staging Supabase | disabled 2026-07-10; kept in the dashboard for instant rollback |
 | `api.bloomlibrary.org/*` (rest) | proxied DNS record | `bloom-functions.azurewebsites.net` (Azure Functions app) | Azure `Request-Context` header visible in responses; the Worker's fall-through relies on this record |

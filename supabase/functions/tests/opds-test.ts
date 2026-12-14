@@ -1,0 +1,916 @@
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
+import Catalog, {
+  setNeglectXmlNamespaces,
+  xmlCommentText,
+} from "../opds/catalog.ts";
+import BookEntry, {
+  getLevelText,
+  getNumberValueFromTags,
+} from "../opds/bookentry.ts";
+
+// Match the Azure unit tests: ignore XML namespaces so elements are plain tags.
+setNeglectXmlNamespaces();
+
+const kTestBookId = "abcdef";
+// It appears we extract the title from the baseUrl and then use that in totally different urls (bloomd)
+const titleInTheBaseUrl = "titleFromTheBaseUrl";
+const kTestBookBaseUrl = `https://s3.amazonaws.com/BloomLibraryBooks/uploader/${titleInTheBaseUrl}`;
+
+// The same fixture book used by the Azure bookEntry.test.ts.
+function makeTestBook(): any {
+  return {
+    objectId: kTestBookId,
+    tags: ["topic:Story Book", "computedLevel:3"],
+    langPointers: [
+      { objectId: "i6YEieQEDU", isoCode: "fil", name: "Filipino", usageCount: 10 },
+      { objectId: "vTo23jVYzz", isoCode: "en", name: "English", usageCount: 3607 },
+    ],
+    bookInstanceId: "e62e76e7-da4d-4e6c-9c67-473f13272133",
+    title: "my main title",
+    allTitles:
+      '{"en":"The Moon and the Cap","fil":"Ang Buwan at ang Sombrero","fr":"La lune et la casquette"}',
+    baseUrl: kTestBookBaseUrl,
+    license: "cc-by",
+    copyright: "Copyright © 2018, Joselito B. Ucag",
+    pageCount: 17,
+    uploader: { objectId: "0YpcRpEw66", username: "joe@example.com" },
+    createdAt: "2018-11-14T09:41:02.365Z",
+    updatedAt: "2020-11-19T15:36:27.921Z",
+    harvestStartedAt: { __type: "Date", iso: "2020-11-19T15:36:07.716Z" },
+    harvestState: "Done",
+    show: {
+      pdf: {},
+      epub: { harvester: true },
+      bloomReader: { harvester: true },
+      readOnline: { harvester: true },
+    },
+    originalPublisher: "Pratham Books",
+  };
+}
+
+Deno.test("opds - omits draft books", () => {
+  const book = makeTestBook();
+  book.draft = true;
+  assertEquals(
+    BookEntry.getOpdsEntryForBook(book, false, "", ""),
+    "<!-- omitting a book because it is in DRAFT -->"
+  );
+});
+
+Deno.test("opds - omits out-of-circulation books", () => {
+  const book = makeTestBook();
+  book.inCirculation = false;
+  assertEquals(
+    BookEntry.getOpdsEntryForBook(book, false, "", ""),
+    "<!-- omitting a book because it is out of circulation -->"
+  );
+});
+
+Deno.test("opds - omits books awaiting review (system:Incoming)", () => {
+  const book = makeTestBook();
+  book.tags.push("system:Incoming");
+  assertEquals(
+    BookEntry.getOpdsEntryForBook(book, false, "", ""),
+    "<!-- omitting a book because it is awaiting site policy review -->"
+  );
+});
+
+Deno.test("opds - omits unharvested books", () => {
+  const book = makeTestBook();
+  book.harvestState = "New";
+  assertEquals(
+    BookEntry.getOpdsEntryForBook(book, false, "", ""),
+    "<!-- omitting a book because of harvest state -->"
+  );
+});
+
+Deno.test("opds - epubOnly omits books whose epub is hidden", () => {
+  const book = makeTestBook();
+  book.show["epub"] = false;
+  assertEquals(
+    BookEntry.getOpdsEntryForBook(book, true, "", ""),
+    "<!-- omitting a book because of artifact settings -->"
+  );
+});
+
+Deno.test("opds - entry contains expected artifact links", () => {
+  const xml = BookEntry.getOpdsEntryForBook(makeTestBook(), false, "", "");
+  assertStringIncludes(
+    xml,
+    `href="https://api.bloomlibrary.org/v1/fs/upload/${kTestBookId}/${titleInTheBaseUrl}.pdf"`
+  );
+  assertStringIncludes(
+    xml,
+    `href="https://api.bloomlibrary.org/v1/fs/harvest/${kTestBookId}/epub/${titleInTheBaseUrl}.epub"`
+  );
+  // no bloomPUBVersion on the fixture, so the old .bloomd extension
+  assertStringIncludes(
+    xml,
+    `href="https://api.bloomlibrary.org/v1/fs/harvest/${kTestBookId}/${titleInTheBaseUrl}.bloomd"`
+  );
+  assertStringIncludes(
+    xml,
+    `href="https://bloomlibrary.org/player/${kTestBookId}"`
+  );
+  assertStringIncludes(
+    xml,
+    `href="https://bloomlibrary.org/book/${kTestBookId}"`
+  );
+  // harvester-produced thumbnail (harvested after Feb 2020)
+  assertStringIncludes(
+    xml,
+    `href="https://api.bloomlibrary.org/v1/fs/harvest/${kTestBookId}/thumbnails/thumbnail-256.png?version=`
+  );
+});
+
+Deno.test("opds - filename survives a baseUrl ending in an encoded slash", () => {
+  // Real book records' baseUrl typically ends in %2f (an encoded trailing
+  // slash). getBookFileName decodes it to a real "/", so the filename
+  // extraction must strip the trailing slash before taking the last segment,
+  // or the generated links get an empty filename (e.g. ".../uploader/.pdf").
+  const book = makeTestBook();
+  book.baseUrl = `https://s3.amazonaws.com/BloomLibraryBooks/uploader/${titleInTheBaseUrl}%2f`;
+  const xml = BookEntry.getOpdsEntryForBook(book, false, "", "");
+  assertStringIncludes(
+    xml,
+    `href="https://api.bloomlibrary.org/v1/fs/upload/${kTestBookId}/${titleInTheBaseUrl}.pdf"`
+  );
+  assertStringIncludes(
+    xml,
+    `href="https://api.bloomlibrary.org/v1/fs/harvest/${kTestBookId}/epub/${titleInTheBaseUrl}.epub"`
+  );
+});
+
+Deno.test("opds - referrer tag is propagated to links", () => {
+  const xml = BookEntry.getOpdsEntryForBook(
+    makeTestBook(),
+    false,
+    "",
+    "example tag"
+  );
+  assertStringIncludes(xml, "ref=example%20tag");
+});
+
+Deno.test("opds - no PDF link when the artifact does not exist", () => {
+  const book = makeTestBook();
+  book.show.pdf.exists = false;
+  const xml = BookEntry.getOpdsEntryForBook(book, false, "", "");
+  assert(!xml.includes(`title="PDF"`));
+});
+
+Deno.test("opds - user opinion beats harvester opinion", () => {
+  const book = makeTestBook();
+  book.show.epub = { harvester: true, user: false };
+  const xml = BookEntry.getOpdsEntryForBook(book, false, "", "");
+  assert(!xml.includes(`title="ePUB"`));
+});
+
+Deno.test("opds - title selection honors desiredLang via allTitles", () => {
+  const xml = BookEntry.getOpdsEntryForBook(makeTestBook(), false, "fil", "");
+  assertStringIncludes(xml, "<title>Ang Buwan at ang Sombrero</title>");
+  const xmlNoLang = BookEntry.getOpdsEntryForBook(makeTestBook(), false, "", "");
+  assertStringIncludes(xmlNoLang, "<title>my main title</title>");
+});
+
+Deno.test("opds - topic tag becomes a lowercased subject element", () => {
+  const book = makeTestBook();
+  book.tags = ["topic:Dogs", "computedLevel:3"];
+  const xml = BookEntry.getOpdsEntryForBook(book, false, "", "");
+  assertStringIncludes(xml, "<subject>dogs</subject>");
+});
+
+Deno.test("opds - level element uses level: tag, falling back to computedLevel:", () => {
+  const book = makeTestBook();
+  book.tags = ["level:1"];
+  assertStringIncludes(
+    BookEntry.getOpdsEntryForBook(book, false, "", ""),
+    `<level>${getLevelText(1)}</level>`
+  );
+
+  book.tags = ["computedLevel:2"];
+  assertStringIncludes(
+    BookEntry.getOpdsEntryForBook(book, false, "", ""),
+    `<level>${getLevelText(2)}</level>`
+  );
+
+  // level wins over computedLevel
+  book.tags = ["level:3", "computedLevel:4"];
+  assertStringIncludes(
+    BookEntry.getOpdsEntryForBook(book, false, "", ""),
+    `<level>${getLevelText(3)}</level>`
+  );
+
+  // if there's no level or computedLevel, don't include the entry
+  book.tags = ["topic:Dogs"];
+  assert(!BookEntry.getOpdsEntryForBook(book, false, "", "").includes("<level>"));
+});
+
+Deno.test("opds - hreflang attributes appear only when langTag is known", () => {
+  const book = makeTestBook();
+  let xml = BookEntry.getOpdsEntryForBook(book, false, "", "");
+  assert(!xml.includes("hreflang"));
+
+  book.show.pdf.langTag = "fr";
+  book.show.epub.langTag = "fr";
+  xml = BookEntry.getOpdsEntryForBook(book, false, "", "");
+  assertStringIncludes(xml, `hreflang="fr"`);
+});
+
+Deno.test("opds - getNumberValueFromTags parses numbers, non-numbers, and missing tags", () => {
+  const tags = ["level:1", "computedLevel:0", "topic:Dogs"];
+  assertEquals(getNumberValueFromTags(tags, "level:"), 1);
+  assertEquals(getNumberValueFromTags(tags, "computedLevel:"), 0);
+  assert(Number.isNaN(getNumberValueFromTags(tags, "topic:")));
+  assertEquals(getNumberValueFromTags(tags, "prefixNotPresent:"), undefined);
+});
+
+Deno.test("opds - root catalog offers epub and all-books subsections", async () => {
+  const xml = await Catalog.getCatalog(
+    "https://api.bloomlibrary.org/v1/opds",
+    {},
+    undefined,
+    true // skipServerElementsForFastTesting
+  );
+  assertStringIncludes(xml, "<title>ePUB books organized by language</title>");
+  assertStringIncludes(xml, "<title>All books organized by language</title>");
+  assertStringIncludes(xml, "YOU SHOULD GET A KEY FROM US ASAP");
+  assertStringIncludes(
+    xml,
+    `href="https://api.bloomlibrary.org/v1/opds?epub=true&amp;organizeby=language"`
+  );
+});
+
+Deno.test("opds - language catalog without a key still renders (fast test mode)", async () => {
+  const xml = await Catalog.getCatalog(
+    "https://api.bloomlibrary.org/v1/opds",
+    { lang: "fr", minimalnavlinks: true },
+    undefined,
+    true // skipServerElementsForFastTesting
+  );
+  assertStringIncludes(xml, "<feed");
+  assertStringIncludes(xml, "<title>Bloom Library Books</title>");
+  // minimalnavlinks: no self/start/up links
+  assert(!xml.includes(`rel="self"`));
+});
+
+// --- ported from the Azure catalog.test.ts / apiAccount.test.ts ---
+
+import { getApiAccount } from "../opds/apiAccount.ts";
+import BloomParseServer from "../_shared/BloomParseServer.ts";
+import { Environment } from "../_shared/utils.ts";
+import { testRequiringSecrets } from "./testSecrets.ts";
+
+// offline: getCatalog with skipServerElementsForFastTesting
+async function makeCatalog(params: Record<string, unknown>, requiresServer = false) {
+  return await Catalog.getCatalog(
+    "https://example.org",
+    params as any,
+    undefined,
+    !requiresServer
+  );
+}
+
+// the href of the feed's rel="self" link (the equivalent of the Azure tests'
+// feed/link[@rel="self"]/@href xpath)
+function selfHref(xml: string): string {
+  const match = /<link rel="self" href="([^"]*)"/.exec(xml);
+  return match ? match[1] : "";
+}
+
+Deno.test("opds - self link carries the epub param only when set", async () => {
+  assertStringIncludes(selfHref(await makeCatalog({ epub: true })), "epub=true");
+  // since "all" artifact types is the default, we don't want to list it when it is chosen
+  assert(!selfHref(await makeCatalog({ epub: false })).includes("epub="));
+  assert(!selfHref(await makeCatalog({})).includes("epub="));
+});
+
+Deno.test("opds - self link carries the organizeby param", async () => {
+  assertStringIncludes(
+    selfHref(await makeCatalog({ epub: true, organizeby: "language" })),
+    "organizeby=language"
+  );
+});
+
+Deno.test("opds - self link carries the apiAccount key param only when present", async () => {
+  assertStringIncludes(
+    selfHref(await makeCatalog({ key: "pat@example.com:123abcd" })),
+    "key=pat%40example.com%3A123abcd"
+  );
+  assert(!selfHref(await makeCatalog({})).includes("key="));
+});
+
+Deno.test("opds - self link carries the lang param", async () => {
+  assertStringIncludes(
+    selfHref(await makeCatalog({ organizeby: "language", lang: "fr" })),
+    "lang=fr"
+  );
+});
+
+Deno.test("opds - api key: 401 if no key at all", async () => {
+  assertEquals((await getApiAccount("")).resultCode, 401);
+});
+
+Deno.test("opds - api key: 403 with format hint for a key with no colon", async () => {
+  // A colon-less key is malformed; the guard should short-circuit to the
+  // format-hint 403 without ever reaching the parse server.
+  const result = await getApiAccount("nocolon");
+  assertEquals(result.resultCode, 403);
+  assertStringIncludes(result.errorMessage ?? "", "Keys are of the form");
+});
+
+Deno.test("opds - api key: 503 if parse server cannot be reached", async () => {
+  const unreachable = {
+    getApiAccount: () =>
+      Promise.reject(new Error("pretend problem talking to Parse Server")),
+  };
+  const result = await getApiAccount("pat@example.com:123abcd", unreachable);
+  assertEquals(result.resultCode, 503);
+  assertStringIncludes(result.errorMessage ?? "", "pretend problem");
+});
+
+// --- live tests; skipped unless the relevant env vars are present ---
+
+const kProdParseSecrets = ["BLOOM_PARSE_APP_ID_PROD"];
+const kDevCatalogServiceSecrets = [
+  "BLOOM_PARSE_APP_ID_DEV",
+  "BLOOM_PARSE_CATALOG_SERVICE_PASSWORD",
+];
+
+testRequiringSecrets({
+  name: "opds - live: language facets are consolidated by isoCode",
+  secrets: kProdParseSecrets,
+  fn: async () => {
+    Catalog.DefaultEmbargoDays = 0;
+    const xml = await Catalog.getCatalog("https://base-url-for-unit-test", {
+      organizeby: "language",
+    });
+    // does not list the same language (by isoCode) twice
+    assertEquals((xml.match(/iso="fr"/g) ?? []).length, 1);
+    // uses the name that is most commonly used among duplicates
+    assertStringIncludes(xml, 'title="français"');
+    // adds up the usages of the duplicate languages
+    const atMost = /iso="fr"[\s\S]*?atMost="(\d+)"/.exec(xml);
+    assert(atMost && parseInt(atMost[1]) > 800, "fr atMost should be > 800");
+    // has a reasonable number of language facets overall
+    const facetCount = (xml.match(/opds:facetGroup="Languages"/g) ?? []).length;
+    assert(facetCount >= 500, `only ${facetCount} language facets`);
+  },
+});
+
+testRequiringSecrets({
+  name: "opds - live: tag query returns a bounded set of books",
+  secrets: kProdParseSecrets,
+  fn: async () => {
+    Catalog.DefaultEmbargoDays = 0;
+    const xml = await Catalog.getCatalog("https://base-url-for-unit-test", {
+      tag: "list:SEL",
+      minimalnavlinks: true,
+    } as any);
+    const entryCount = (xml.match(/<entry>/g) ?? []).length;
+    assert(entryCount >= 59, `only ${entryCount} entries`);
+    assert(entryCount <= 300, `${entryCount} entries; are we getting ALL books?`);
+  },
+});
+
+testRequiringSecrets({
+  name: "opds - live: bogus api key gives 403",
+  secrets: kDevCatalogServiceSecrets,
+  fn: async () => {
+    assertEquals(
+      (
+        await getApiAccount(
+          "bogus",
+          new BloomParseServer(Environment.DEVELOPMENT)
+        )
+      ).resultCode,
+      403
+    );
+  },
+});
+
+testRequiringSecrets({
+  name: "opds - live: finds the unit-test account on dev server",
+  secrets: [
+    ...kDevCatalogServiceSecrets,
+    "BLOOM_PARSE_API_ACCOUNT_OBJECT_ID_UNIT_TEST",
+  ],
+  fn: async () => {
+    const answer = await getApiAccount(
+      `unit-test@example.com:${Deno.env.get(
+        "BLOOM_PARSE_API_ACCOUNT_OBJECT_ID_UNIT_TEST"
+      )}`,
+      new BloomParseServer(Environment.DEVELOPMENT)
+    );
+    assertEquals(answer.errorMessage, undefined);
+    assertEquals(answer.resultCode, 0);
+    assert(answer.account);
+    // undefined means default. This is different from 0, which means no embargo.
+    assertEquals(answer.account!.embargoDays, undefined);
+    assertEquals(answer.account!.user.username, "unit-test@example.com");
+    assertEquals(answer.account!.referrerTag, "unit-test-account");
+  },
+});
+
+// --- paging (offline: a fake Parse server answers the catalog's queries) ---
+
+import {
+  getApiBaseUrl,
+  kDefaultOpdsPageSize,
+  OPDS_PAGE_SIZE,
+  readOpdsPageSize,
+} from "../opds/catalog.ts";
+import { parsePageParam, readCatalogParams } from "../opds/params.ts";
+import {
+  getHarvesterBaseUrl,
+  getThumbnailUrl,
+  getUploadBaseUrl,
+} from "../opds/fsLinks.ts";
+
+// Enough books for two full pages and a partial third. Titles repeat (every
+// tenth book shares one), so an order by title alone would leave ties.
+// The paging tests page with this size; production uses OPDS_PAGE_SIZE.
+const kTestPageSize = 50;
+
+const kFakeBookCount = kTestPageSize * 2 + 7;
+const kFakeBooks = Array.from({ length: kFakeBookCount }, (_, i) => {
+  const book = makeTestBook();
+  // objectIds that do not sort the same way as the books were made
+  book.objectId = `id${String((i * 7919) % 100000).padStart(5, "0")}`;
+  book.bookInstanceId = `instance-${book.objectId}`;
+  book.title = `title ${String(i % (kFakeBookCount / 10)).padStart(4, "0")}`;
+  book.allTitles = undefined;
+  return book;
+});
+
+// Stands in for Parse's books and language queries while `fn` runs, with
+// `options.books` as the books table (by default kFakeBooks). The language
+// query finds no languages unless `options.languages` answers it instead, and
+// the books query answers after `options.booksDelayMs`, if given. Like
+// MongoDB, it sorts by the keys in `order` and breaks remaining ties in an
+// arbitrary order that differs from one query to the next, so a page order
+// that is not unique shows up as repeated or missing books. Returns the
+// parameters of the books queries it answered (Parse's POST-as-GET body).
+async function withFakeParse(
+  fn: () => Promise<void>,
+  options: {
+    books?: any[];
+    languages?: () => Response;
+    booksDelayMs?: number;
+  } = {}
+): Promise<Record<string, any>[]> {
+  const books = options.books ?? kFakeBooks;
+  const bookQueries: Record<string, any>[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.pathname.endsWith("/classes/language")) {
+      return Promise.resolve(
+        options.languages?.() ?? Response.json({ results: [] })
+      );
+    }
+    if (!url.pathname.endsWith("/classes/books")) {
+      throw new Error(`unexpected fetch in a paging test: ${url}`);
+    }
+    const query = JSON.parse(String(init?.body));
+    bookQueries.push(query);
+    const keys = String(query.order ?? "")
+      .split(",")
+      .filter((k: string) => k);
+    const shuffled = books
+      .map((book) => ({ book, tieBreak: Math.random() }))
+      .sort((a, b) => a.tieBreak - b.tieBreak)
+      .map((x) => x.book);
+    const sorted = shuffled.sort((a, b) => {
+      for (const key of keys) {
+        if (a[key] < b[key]) return -1;
+        if (a[key] > b[key]) return 1;
+      }
+      return 0;
+    });
+    const skip = Number(query.skip ?? 0);
+    const limit = Number(query.limit ?? 100);
+    const response = Response.json({ results: sorted.slice(skip, skip + limit) });
+    return options.booksDelayMs === undefined
+      ? Promise.resolve(response)
+      : new Promise((resolve) =>
+          setTimeout(() => resolve(response), options.booksDelayMs)
+        );
+  }) as typeof fetch;
+  try {
+    await fn();
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+  return bookQueries;
+}
+
+async function getPage(params: Record<string, unknown>): Promise<string> {
+  return await Catalog.getCatalog(
+    "https://example.org/v1/opds",
+    params as any,
+    undefined,
+    false,
+    kTestPageSize
+  );
+}
+
+function entryIds(xml: string): string[] {
+  return [...xml.matchAll(/<id>(instance-[^<]*)<\/id>/g)].map((m) => m[1]);
+}
+
+function linkHref(xml: string, rel: string): string | undefined {
+  const match = new RegExp(`<link rel="${rel}" href="([^"]*)"`).exec(xml);
+  return match ? match[1] : undefined;
+}
+
+Deno.test("opds - paging: pages hold at most the page size of books, in order, each book once", async () => {
+  const pages: string[] = [];
+  const queries = await withFakeParse(async () => {
+    for (let page = 1; page <= 3; page++) {
+      pages.push(await getPage({ lang: "en", page }));
+    }
+  });
+
+  assertEquals(
+    pages.map((xml) => entryIds(xml).length),
+    [kTestPageSize, kTestPageSize, 7]
+  );
+  // Page 2 starts where page 1 ended, and the pages together are every
+  // book exactly once, in title-then-objectId order.
+  const expected = [...kFakeBooks]
+    .sort((a, b) =>
+      a.title === b.title
+        ? a.objectId < b.objectId ? -1 : 1
+        : a.title < b.title ? -1 : 1
+    )
+    .map((book) => book.bookInstanceId);
+  assertEquals(pages.flatMap(entryIds), expected);
+
+  // The paging is done in the Parse query, never by loading every book.
+  assertEquals(
+    queries.map((q) => [q.skip, q.limit, q.order]),
+    [1, 2, 3].map((page) => [
+      (page - 1) * kTestPageSize,
+      kTestPageSize + 1,
+      "title,objectId",
+    ])
+  );
+});
+
+Deno.test("opds - paging: next only while more remain, previous after the first page", async () => {
+  let page1 = "", page2 = "", page3 = "", page4 = "";
+  await withFakeParse(async () => {
+    page1 = await getPage({ lang: "en" }); // no page param means page 1
+    page2 = await getPage({ lang: "en", page: 2 });
+    page3 = await getPage({ lang: "en", page: 3 });
+    page4 = await getPage({ lang: "en", page: 4 }); // past the end
+  });
+  const base = "https://example.org/v1/opds?lang=en";
+
+  assertEquals(linkHref(page1, "first"), base);
+  assertEquals(linkHref(page1, "previous"), undefined);
+  assertEquals(linkHref(page1, "next"), `${base}&amp;page=2`);
+
+  assertEquals(linkHref(page2, "first"), base);
+  assertEquals(linkHref(page2, "previous"), base);
+  assertEquals(linkHref(page2, "next"), `${base}&amp;page=3`);
+
+  // the last page has no next
+  assertEquals(linkHref(page3, "previous"), `${base}&amp;page=2`);
+  assertEquals(linkHref(page3, "next"), undefined);
+
+  assertEquals(entryIds(page4).length, 0);
+  assertEquals(linkHref(page4, "next"), undefined);
+  assertEquals(linkHref(page4, "previous"), `${base}&amp;page=3`);
+});
+
+Deno.test("opds - paging: a feed that fits on one page has no next or previous", async () => {
+  let xml = "";
+  await withFakeParse(async () => {
+    xml = await getPage({ lang: "en" });
+  }, { books: kFakeBooks.slice(0, kTestPageSize) }); // exactly one full page
+  assertEquals(entryIds(xml).length, kTestPageSize);
+  assertEquals(linkHref(xml, "next"), undefined);
+  assertEquals(linkHref(xml, "previous"), undefined);
+  assertEquals(linkHref(xml, "first"), "https://example.org/v1/opds?lang=en");
+});
+
+Deno.test("opds - paging: links carry every other parameter and the self link's type", async () => {
+  let xml = "";
+  await withFakeParse(async () => {
+    xml = await getPage({
+      lang: "fr",
+      tag: "list:SEL",
+      src: "dev",
+      epub: false, // the default, so it is left out like on the self link
+      organizeby: "language",
+      key: "pat@example.com:123abcd",
+      ref: "partner tag",
+      page: 2,
+    });
+  });
+  const params =
+    "lang=fr&amp;tag=list%3ASEL&amp;src=dev&amp;organizeby=language" +
+    "&amp;key=pat%40example.com%3A123abcd&amp;ref=partner%20tag";
+  const base = `https://example.org/v1/opds?${params}`;
+  assertEquals(linkHref(xml, "self"), `${base}&amp;page=2`);
+  assertEquals(linkHref(xml, "first"), base);
+  assertEquals(linkHref(xml, "previous"), base);
+  assertEquals(linkHref(xml, "next"), `${base}&amp;page=3`);
+
+  const selfType = /<link rel="self" href="[^"]*" (type="[^"]*")/.exec(xml)![1];
+  for (const rel of ["first", "previous", "next"]) {
+    assertStringIncludes(
+      xml,
+      `<link rel="${rel}" href="${linkHref(xml, rel)}" ${selfType}/>`
+    );
+  }
+});
+
+Deno.test("opds - paging: minimalnavlinks keeps the paging links", async () => {
+  let xml = "";
+  await withFakeParse(async () => {
+    xml = await getPage({ tag: "list:SEL", minimalnavlinks: true });
+  });
+  assertEquals(linkHref(xml, "self"), undefined);
+  assertEquals(
+    linkHref(xml, "next"),
+    "https://example.org/v1/opds?tag=list%3ASEL&amp;minimalnavlinks=true&amp;page=2"
+  );
+});
+
+Deno.test("opds - paging: the root and the language list are not paged", async () => {
+  const root = await makeCatalog({ page: 3 });
+  assert(!root.includes("page="));
+  assert(!root.includes(`rel="next"`));
+
+  let languages = "";
+  const queries = await withFakeParse(async () => {
+    languages = await getPage({ organizeby: "language", page: 2 });
+  });
+  assertEquals(queries.length, 0); // no books queried
+  assert(!languages.includes(`rel="next"`));
+});
+
+Deno.test("opds - paging: parsePageParam accepts only whole numbers from 1", () => {
+  assertEquals(parsePageParam("1"), 1);
+  assertEquals(parsePageParam(" 12 "), 12);
+  for (const bad of ["", "0", "-1", "1.5", "two", "1e3", "99999999999999999999"]) {
+    assertEquals(parsePageParam(bad), undefined, `"${bad}"`);
+  }
+});
+
+Deno.test("opds - fs links are based on the feed URL up to /v1, else on the public API", () => {
+  assertEquals(
+    getApiBaseUrl("https://api.bloomlibrary.org/v1/opds"),
+    "https://api.bloomlibrary.org/v1"
+  );
+  assertEquals(
+    getApiBaseUrl("http://127.0.0.1:54321/functions/v1/opds"),
+    "http://127.0.0.1:54321/functions/v1"
+  );
+  // a direct call, not through the worker: the edge runtime's path is just /opds
+  assertEquals(getApiBaseUrl("http://localhost:8000/opds"), "https://api.bloomlibrary.org/v1");
+  // "v1" inside another segment is not the API version
+  assertEquals(getApiBaseUrl("https://hostv1.example.org/opds"), "https://api.bloomlibrary.org/v1");
+});
+
+Deno.test("opds - a failed Parse query fails the request even while the other query is still running", async () => {
+  await withFakeParse(
+    async () => {
+      await assertRejects(() => getPage({ lang: "en" }), Error, "languages");
+    },
+    {
+      languages: () => new Response("down", { status: 503 }),
+      // the books query answers only after the language query has failed
+      booksDelayMs: 50,
+    }
+  );
+});
+
+// --- reading the query string ---
+
+function read(query: string) {
+  return readCatalogParams(new URLSearchParams(query));
+}
+
+Deno.test("opds - params: each parameter is read as its own type", () => {
+  assertEquals(
+    read(
+      "lang=fr&tag=list:SEL&key=pat@example.com:1&ref=r&organizeby=language&epub=true&minimalnavlinks=0&src=DEV&page=3"
+    ),
+    {
+      params: {
+        lang: "fr",
+        tag: "list:SEL",
+        key: "pat@example.com:1",
+        ref: "r",
+        organizeby: "language",
+        epub: true,
+        minimalnavlinks: false,
+        src: Environment.DEVELOPMENT,
+        page: 3,
+      },
+    }
+  );
+  // absent parameters stay unset
+  assertEquals(read(""), {
+    params: {
+      lang: undefined,
+      tag: undefined,
+      key: undefined,
+      ref: undefined,
+      organizeby: undefined,
+      epub: undefined,
+      minimalnavlinks: undefined,
+    },
+  });
+});
+
+Deno.test("opds - params: an unknown src is refused; an empty one means the default", () => {
+  for (const src of ["staging", "production", "prod2"]) {
+    const result = read(`lang=fr&src=${src}`);
+    assert("error" in result, src);
+    assertStringIncludes(result.error, "src must be");
+  }
+  const empty = read("lang=fr&src=");
+  assert("params" in empty);
+  assertEquals(empty.params.src, undefined);
+  for (const [src, env] of [
+    ["prod", Environment.PRODUCTION],
+    ["Prod", Environment.PRODUCTION],
+    ["dev", Environment.DEVELOPMENT],
+    ["unit-test", Environment.UNITTEST],
+  ]) {
+    const result = read(`src=${src}`);
+    assert("params" in result, src);
+    assertEquals(result.params.src, env);
+  }
+});
+
+Deno.test("opds - params: a bad page is refused", () => {
+  const result = read("lang=fr&page=0");
+  assert("error" in result);
+  assertStringIncludes(result.error, "page must be");
+});
+
+// --- links to book files ---
+
+function bookIn(bucketFolder: string): any {
+  const book = makeTestBook();
+  book.baseUrl = `https://s3.amazonaws.com/${bucketFolder}/uploader%2fguid%2fMy+Book%2f`;
+  return book;
+}
+
+Deno.test("opds - fs links: a book's buckets follow the upload bucket its baseUrl is in", () => {
+  const prod = bookIn("BloomLibraryBooks");
+  assertEquals(getUploadBaseUrl(prod), `https://api.bloomlibrary.org/v1/fs/upload/${kTestBookId}`);
+  assertEquals(getHarvesterBaseUrl(prod), `https://api.bloomlibrary.org/v1/fs/harvest/${kTestBookId}`);
+
+  const dev = bookIn("BloomLibraryBooks-Sandbox");
+  assertEquals(getUploadBaseUrl(dev, "https://x.org/v1"), `https://x.org/v1/fs/dev-upload/${kTestBookId}`);
+  assertEquals(getHarvesterBaseUrl(dev, "https://x.org/v1"), `https://x.org/v1/fs/dev-harvest/${kTestBookId}`);
+});
+
+Deno.test("opds - fs links: none for an unknown bucket, a missing baseUrl, or an unharvested book", () => {
+  const unknown = bookIn("SomeOtherBucket");
+  assertEquals(getUploadBaseUrl(unknown), undefined);
+  assertEquals(getHarvesterBaseUrl(unknown), undefined);
+  assertEquals(getThumbnailUrl(unknown), undefined);
+
+  const noBaseUrl = makeTestBook();
+  noBaseUrl.baseUrl = undefined;
+  assertEquals(getUploadBaseUrl(noBaseUrl), undefined);
+  assertEquals(getHarvesterBaseUrl(noBaseUrl), undefined);
+
+  const unharvested = bookIn("BloomLibraryBooks");
+  unharvested.harvestState = "New";
+  assertEquals(getHarvesterBaseUrl(unharvested), undefined);
+  // the thumbnail then comes from the upload
+  assertEquals(
+    getThumbnailUrl(unharvested),
+    `https://api.bloomlibrary.org/v1/fs/upload/${kTestBookId}/thumbnail-256.png?version=${unharvested.updatedAt}`
+  );
+});
+
+// --- feeds that Azure got wrong ---
+
+Deno.test("opds - an ePUB feed with no language takes any ePUB, and one with a language only its own", () => {
+  // the fixture's ePUB language is its first langPointer, fil
+  const included = (lang: string) =>
+    BookEntry.getOpdsEntryForBook(makeTestBook(), true, lang, "").startsWith("<entry>");
+  assert(included(""), "a tag feed (no lang) should list the book's ePUB");
+  assert(included("fil"));
+  assert(!included("en"));
+});
+
+Deno.test("opds - an ePUB entry names the ePUB's language, also in a feed with no language", () => {
+  const language = (lang: string, epubLangTag?: string) => {
+    const book = makeTestBook();
+    if (epubLangTag) book.show.epub.langTag = epubLangTag;
+    const xml = BookEntry.getOpdsEntryForBook(book, true, lang, "");
+    return [...xml.matchAll(/<(?:dcterms:)?language>([^<]*)<\/(?:dcterms:)?language>/g)].map((m) => m[1]);
+  };
+  // the fixture's ePUB has no language tag, so its first langPointer (fil) stands in
+  assertEquals(language(""), ["fil"]);
+  assertEquals(language("", "en"), ["en"]);
+  assertEquals(language("fil"), ["fil"]);
+});
+
+Deno.test("opds - the account comments hold no '--', which XML comments forbid", async () => {
+  const account = {
+    user: { username: "pat--x@example.com" },
+    referrerTag: undefined,
+    embargoDays: 0,
+  } as any;
+  const xml = await Catalog.getCatalog("https://example.org", {} as any, account, true);
+  const comments = [...xml.matchAll(/<!--([\s\S]*?)-->/g)].map((m) => m[1]);
+  assert(comments.length >= 3, `found ${comments.length} comments`);
+  for (const text of comments) {
+    assert(!text.includes("--"), `comment contains "--": ${text}`);
+    assert(!text.endsWith("-"), `comment ends with "-": ${text}`);
+  }
+  assertStringIncludes(xml, "ReferrerTag: (missing)");
+  assertEquals(xmlCommentText("a---b--c-d"), "a-b-c-d");
+});
+
+Deno.test("opds - language facets escape the language's name and code", async () => {
+  let xml = "";
+  await withFakeParse(
+    async () => {
+      xml = await getPage({ organizeby: "language" });
+    },
+    {
+      languages: () =>
+        Response.json({
+          results: [
+            { objectId: "l1", isoCode: "x&y", name: 'English & "French"', usageCount: 5 },
+          ],
+        }),
+    }
+  );
+  assertStringIncludes(xml, 'title="English &amp; &quot;French&quot;"');
+  assertStringIncludes(xml, 'iso="x&amp;y"');
+  assertStringIncludes(xml, "?lang=x%26y");
+});
+
+Deno.test("opds - the root's 'All books' link drops the ePUB filter", async () => {
+  const xml = await makeCatalog({ epub: true });
+  const subsection = (title: string) => {
+    const match = new RegExp(
+      `<title>${title}</title>[\\s\\S]*?<link rel="subsection" href="([^"]*)"`
+    ).exec(xml);
+    return match ? match[1] : "";
+  };
+  assertStringIncludes(subsection("ePUB books organized by language"), "epub=true");
+  const allBooks = subsection("All books organized by language");
+  assertStringIncludes(allBooks, "organizeby=language");
+  assert(!allBooks.includes("epub="), allBooks);
+});
+
+Deno.test("opds - paging: by default a feed pages with OPDS_PAGE_SIZE", async () => {
+  // more books than the default page size
+  const books = Array.from({ length: 1234 }, (_, i) => {
+    const book = makeTestBook();
+    book.objectId = `big${String(i).padStart(5, "0")}`;
+    book.bookInstanceId = `instance-${book.objectId}`;
+    return book;
+  });
+  let xml = "";
+  const queries = await withFakeParse(async () => {
+    xml = await Catalog.getCatalog("https://example.org/v1/opds", { lang: "en" } as any);
+  }, { books });
+  assertEquals(entryIds(xml).length, Math.min(books.length, OPDS_PAGE_SIZE));
+  assertEquals(linkHref(xml, "next") !== undefined, books.length > OPDS_PAGE_SIZE);
+  assertEquals(
+    queries.map((q) => [q.skip, q.limit]),
+    [[0, OPDS_PAGE_SIZE + 1]]
+  );
+});
+
+Deno.test("opds - the page size comes from OPDS_PAGE_SIZE, 500 when it is unset or bad", () => {
+  const warnings: string[] = [];
+  const realWarn = console.warn;
+  console.warn = (message: string) => warnings.push(message);
+  try {
+    assertEquals(readOpdsPageSize(undefined), kDefaultOpdsPageSize);
+    assertEquals(readOpdsPageSize(""), kDefaultOpdsPageSize);
+    assertEquals(warnings, [], "unset is not a mistake, so it gives no warning");
+    assertEquals(readOpdsPageSize("100000"), 100000);
+    assertEquals(readOpdsPageSize(" 750 "), 750);
+    assertEquals(warnings, []);
+    for (const bad of ["abc", "0", "-5", "1.5", "1e5", "500x"]) {
+      assertEquals(readOpdsPageSize(bad), kDefaultOpdsPageSize, bad);
+    }
+    assertEquals(warnings.length, 6);
+    assertStringIncludes(warnings[0], 'OPDS_PAGE_SIZE "abc"');
+  } finally {
+    console.warn = realWarn;
+  }
+  assertEquals(kDefaultOpdsPageSize, 500);
+});

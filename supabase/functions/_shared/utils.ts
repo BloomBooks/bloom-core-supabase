@@ -16,14 +16,31 @@ export function getEnvironment(request?: Request): Environment {
   }
   
   const url = new URL(request.url);
-  const env = url.searchParams.get("env");
-  // Only accept known environment values; anything else (or nothing) means
-  // the default. Without this check an arbitrary string would flow through
-  // and be treated as production by downstream switch statements.
-  if (env && (Object.values(Environment) as string[]).includes(env)) {
-    return env as Environment;
-  }
-  return DefaultEnvironment;
+  // Anything but a known environment (or nothing) means the default.
+  return parseEnvironment(url.searchParams.get("env")) ?? DefaultEnvironment;
+}
+
+// The environment that `value` names, or undefined when it names none.
+// Without this check an arbitrary string would flow through and be treated
+// as production by downstream switch statements.
+export function parseEnvironment(
+  value: string | null | undefined
+): Environment | undefined {
+  return value && (Object.values(Environment) as string[]).includes(value)
+    ? (value as Environment)
+    : undefined;
+}
+
+// Escapes text for XML or HTML, as element content or as an attribute value
+// in either kind of quotes. Characters outside ASCII are left as they are,
+// which is valid under the UTF-8 encoding that our pages and feeds declare.
+export function escapeMarkup(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/'/g, "&apos;")
+    .replace(/"/g, "&quot;");
 }
 
 export function getNumberFromQuery(
@@ -48,6 +65,22 @@ export function getBooleanFromQueryAsOneOrZero(
   } else {
     return undefined;
   }
+}
+
+// Query-string values always arrive as strings, so a param typed as a boolean
+// (e.g. opds `epub`, `minimalnavlinks`) needs its text interpreted: the literal
+// strings "false", "0", "no", and "" mean false; any other present value means
+// true. Without this, `epub=false` would be a truthy non-empty string and turn
+// the option ON. Returns undefined when the param is absent so callers can leave
+// it unset rather than injecting a default.
+export function parseBooleanQueryParam(
+  value: string | null | undefined
+): boolean | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  const v = value.trim().toLowerCase();
+  return !(v === "" || v === "false" || v === "0" || v === "no");
 }
 
 // Browsers on https://bloomlibrary.org or any https subdomain of it may call

@@ -1,4 +1,5 @@
 import { Environment } from "./utils.ts";
+import { uploadS3BucketFor } from "./buckets.ts";
 
 export type User = {
   objectId: string;
@@ -88,17 +89,15 @@ export default class BloomParseServer {
     const baseUrl: string = rawBaseUrl.replace(/%2f/g, "/"); // I don't know why anyone thinks / needs to be url-encoded.
     const urlWithoutFinalSlash = baseUrl.replace(/\/$/, "");
     let url: string;
-    if (bucket.startsWith("BloomLibraryBooks")) {
+    const uploadBucket = uploadS3BucketFor(bucket);
+    if (!uploadBucket) {
       url = urlWithoutFinalSlash;
     } else {
-      // chop off the title at the end of baseUrl.
+      // The harvester's folder has no title: chop it off the end of baseUrl.
       const idx = urlWithoutFinalSlash.lastIndexOf("/");
-      url = urlWithoutFinalSlash.substring(0, idx);
-      if (bucket === "bloomharvest-sandbox") {
-        url = url.replace("BloomLibraryBooks-Sandbox", bucket);
-      } else if (bucket === "bloomharvest") {
-        url = url.replace("BloomLibraryBooks", bucket);
-      }
+      url = urlWithoutFinalSlash
+        .substring(0, idx)
+        .replace(`/${uploadBucket}/`, `/${bucket}/`);
     }
     const idxCheck = url.indexOf("/" + bucket + "/");
     if (idxCheck < 0) {
@@ -122,8 +121,13 @@ export default class BloomParseServer {
   }
 
   private static extractBookFilename(baseUrl: string): string {
-    const parts = baseUrl.split("/");
-    return parts[parts.length - 1];
+    // Strip a trailing slash before taking the last path segment. The typical
+    // book.baseUrl ends in an encoded slash (%2f) which getBookFileName turns
+    // into a real trailing "/", so without this the last segment would be empty.
+    const urlWithoutFinalSlash = baseUrl.replace(/\/$/, "");
+    return urlWithoutFinalSlash.substring(
+      urlWithoutFinalSlash.lastIndexOf("/") + 1
+    );
   }
 
   public async getBookByDatabaseId(
@@ -407,6 +411,104 @@ export default class BloomParseServer {
       return lang.objectId;
     }
     return await this.createLanguage(langJson);
+  }
+
+  // Get one page of the books in circulation that fit the current parameters:
+  // the `limit` books after the first `skip`, in an order that is the same on
+  // every request (title, then the unique objectId), so that consecutive pages
+  // neither repeat nor skip a book. The paging is done by Parse so that no
+  // request loads a whole language. Further filtering may be needed, but the
+  // query's filters reduce the transfer considerably.
+  public async getBooksForCatalog(
+    desiredLang: string | undefined,
+    tag: string | undefined,
+    embargoDays: number,
+    skip: number,
+    limit: number
+  ): Promise<any[]> {
+    // One day less than the embargo, to make sure we get all books from the
+    // last day (since we're using less than or equal to the truncated date).
+    const newestDateString = new Date(
+      Date.now() - (embargoDays - 1) * 24 * 60 * 60 * 1000
+    )
+      .toISOString()
+      .split("T")[0];
+
+    const where: Record<string, unknown> = {
+      inCirculation: true,
+      draft: false,
+      createdAt: { $lte: { __type: "Date", iso: newestDateString } },
+    };
+
+    if (desiredLang)
+      where.langPointers = {
+        $inQuery: { where: { isoCode: desiredLang }, className: "language" },
+      };
+
+    if (tag) {
+      // Note on querying tags, which is an array type. https://docs.parseplatform.org/rest/guide/#queries-on-array-values
+      // says that its implicit that you're only requiring the value to exist in the array, and if you really mean to match
+      // all of them, then you have to use $all.
+      where.tags = tag;
+    }
+
+    const { books } = await this.getBooks(
+      JSON.stringify(where),
+      ["langPointers"],
+      { limit, skip, order: "title,objectId" }
+    );
+    return books;
+  }
+
+  // Get an object containing the data from the apiAccount table row with the
+  // specified ID (not yet authenticated).
+  public async getApiAccount(objectId: string): Promise<ApiAccount | null> {
+    let sessionToken;
+    try {
+      sessionToken = await this.loginAsCatalogService();
+      if (!sessionToken) {
+        throw new Error(
+          "The Catalog Service could not log in to Parse Server."
+        );
+      }
+    } catch (err) {
+      throw new Error(
+        `Could not log in as catalog service: ${
+          err instanceof Error ? err.message : JSON.stringify(err)
+        }`
+      );
+    }
+    try {
+      const url = new URL(this.getParseTableUrl("apiAccount"));
+      url.searchParams.append("include", "user");
+      url.searchParams.append(
+        "where",
+        JSON.stringify({ objectId: { $eq: objectId } })
+      );
+
+      const response = await fetch(url.toString(), {
+        headers: {
+          "X-Parse-Application-Id": this.getParseAppId(),
+          "X-Parse-Session-Token": sessionToken,
+        },
+      });
+
+      if (!response.ok) {
+        throw new Error(`status ${response.status}: ${await response.text()}`);
+      }
+
+      const data = await response.json();
+      if (data?.results?.length === 1) {
+        return data.results[0] as ApiAccount;
+      }
+    } catch (err) {
+      throw new Error(
+        `Could not get apiAccount: ${
+          err instanceof Error ? err.message : JSON.stringify(err)
+        }`
+      );
+    }
+    return null;
   }
 
   // Get the count of books with the given language tag where 'rebrand' is false and 'inCirculation' is true and 'draft' is false.
