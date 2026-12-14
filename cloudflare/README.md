@@ -59,6 +59,40 @@ the error format `{ code, retryAfterSeconds? }` and the log line) is described i
 [`gateway/index.js`](gateway/index.js). Rate limits are a rate-limiting rule on the route in the
 Cloudflare dashboard, which runs before the worker; nothing in code.
 
+**The login step** ([`gateway/login.js`](gateway/login.js)). When the var `GATEWAY_REQUIRE_LOGIN`
+is `"true"` (on in staging, off in production), every gateway request needs a Bloom Library login
+that is not blocked, so that each use of our keys is tied to an account we can limit or block.
+
+- Bloom sends the login's Parse session token in `X-Bloom-Session-Token`, and `X-Bloom-Parse-Env:
+  dev` for a login to the sandbox (dev.bloomlibrary.org); anything else means production. Desktop
+  sends these from 6.5 on (BL-17414). The CORS preflight allows both headers.
+- The worker checks the token with Parse's `users/me` (production, or the sandbox for a `dev`
+  login; `PARSE_SERVERS` in `login.js`) and keeps a valid login in the `GATEWAY_CACHE` namespace for an
+  hour, under `login:<sha256 of env and token>`, so Parse sees about one call per user per hour.
+- No token, or one Parse refuses: 401 `{"code":"loginRequired"}`. A blocked user: 403
+  `{"code":"blocked"}`. Parse failing: 502 `{"code":"unavailable"}`, so nobody is told to sign in
+  because Parse is down. These codes and both headers join the contract.
+- The token is never logged. Each log line names the Parse user (`user`) and the login's KV key
+  (`login`), which is not a credential.
+- Turning it on in production waits for a 6.5 beta that sends the login and for Workers Paid:
+  each new login is a KV write, and the Free plan allows 1,000 a day for the whole account.
+
+**Blocking a user.** The blocked list is read only when the worker asks Parse, so a block reaches a
+user whose login is cached within the hour. To block someone (production shown; add
+`--env staging` for staging):
+
+```bash
+# 1. Find their Parse user id (objectId), and their login keys in the Workers logs ("user" and "login").
+# 2. Block them; the value is a note to ourselves.
+npx wrangler kv key put "blocked-user:<objectId>" "<why>" --binding GATEWAY_CACHE --remote
+# 3. Optional, to block them at once: delete each of their cached logins.
+npx wrangler kv key delete "login:<hash>" --binding GATEWAY_CACHE --remote
+```
+
+Unblock with `npx wrangler kv key delete "blocked-user:<objectId>" ...`. The blocked list lives in
+the same namespace as the search cache, so never clear that namespace wholesale. A Cloudflare
+custom rule blocking an IP on the route works at once, but only by IP, which may be shared.
+
 **Pixabay** (`/v1/gateway/pixabay`):
 
 - Takes `q` (trimmed and lowercased; at most 100 characters) and `page` (default 1), or a numeric
@@ -83,10 +117,15 @@ Cloudflare dashboard, which runs before the worker; nothing in code.
 **Verification** (staging shown):
 
 ```bash
-# 200 with Pixabay's JSON and Access-Control-Allow-Origin: *; run twice, and the logs show a miss then a hit
+# Staging requires a login: <token> is the session token of a Bloom Library login (production;
+# add -H "X-Bloom-Parse-Env: dev" for a dev.bloomlibrary.org login).
+LOGIN=(-H "X-Bloom-Session-Token: <token>")
+# 401 {"code":"loginRequired"}
 curl -sD - "https://staging-api.bloomlibrary.org/v1/gateway/pixabay?q=cat&page=1"
+# 200 with Pixabay's JSON and Access-Control-Allow-Origin: *; run twice, and the logs show a miss then a hit
+curl -sD - "${LOGIN[@]}" "https://staging-api.bloomlibrary.org/v1/gateway/pixabay?q=cat&page=1"
 # 400 {"code":"badRequest"}
-curl -sD - "https://staging-api.bloomlibrary.org/v1/gateway/pixabay?page=1"
+curl -sD - "${LOGIN[@]}" "https://staging-api.bloomlibrary.org/v1/gateway/pixabay?page=1"
 # 404 {"code":"unavailable"}
 curl -sD - "https://staging-api.bloomlibrary.org/v1/gateway/nosuchservice"
 ```
@@ -296,7 +335,7 @@ auth headers get dropped on cross-origin redirects.
 ## Files
 
 - [`worker.js`](worker.js) — the worker's entry point and router (ES module, no dependencies)
-- [`gateway/`](gateway/) — the gateway pipeline and one module per service
+- [`gateway/`](gateway/) — the gateway pipeline, its login step and one module per service
 - [`wrangler.toml`](wrangler.toml) — the deployment config: routes, variables, KV bindings, logs
 
 ## How they were deployed (reference)
