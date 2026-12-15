@@ -526,9 +526,8 @@ api-spec, host/deploy config, READMEs — has been ported here or superseded):
   wrapping its handler in `index.ts`: `Deno.serve(workerOnly(handleMyRequest))`, from
   `_shared/workerOnly.ts`. Every function in a worker's `SUPABASE_FUNCTIONS` must do it. A function
   that something else has to call directly goes in the opt-out list in that file, with the reason,
-  and needs its own protection; `contentfulToCrowdin` is the only one (a scheduled workflow calls
-  it, with `x-bloom-cron-secret`). `tests/workerOnly-test.ts` fails for a function that does
-  neither.
+  and needs its own protection, as `contentfulToCrowdin` has. `tests/workerOnly-test.ts` fails for
+  a function that does neither.
 - **JWT:** each new public function needs `verify_jwt = false` in `supabase/config.toml`
   (or an explicit auth design if we ever want Supabase-native auth).
 - **Testing:** keep the ported Jest tests as Deno tests (pattern established in
