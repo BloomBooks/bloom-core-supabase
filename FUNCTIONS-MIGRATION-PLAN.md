@@ -374,13 +374,22 @@ same daily 22:30 UTC schedule — but the port changed several things:
   positive whole number also gives 500, with a warning in the log. Production sets 100000, the
   limit of Azure's catalog query, so that no feed is split and a client that does not follow
   `next` links sees no change; it will be unset, giving 500, once the api key holders have been
-  told to follow `next` links. Staging also sets 100000 (since 2026-12-14; unset it there to test
-  paging). Each
+  told to follow `next` links. Staging leaves it unset except to test big feeds.
+  The function builds a page from Parse queries of at most 2000 books (`kBooksPerQuery`), one after
+  another, and asks only for the fields that an entry uses, because Supabase stops a function at
+  256 MB of memory or 2 s of CPU. Each
   function instance logs `opds: page size <n>` once, as it starts. The output diff against Azure (`lang`/`tag`/`epub`/`src`/`key` matrix) ran
   on staging on 2026-12-14 (BL-17460): every entry both sides list is identical, and
   paged feeds add up to Azure's entries with none missing or repeated. Supabase serves a
   function's GET responses as `text/plain` (see "HTML on `*.supabase.co`"), so the worker
   re-serves `opds`'s feeds as `application/xml; charset=utf-8`, as Azure did (`asOpdsFeed`).
+- **Before production is switched, check a production-sized feed on staging:** set
+  `OPDS_PAGE_SIZE=100000` on the staging Supabase project and request
+  `https://staging-api.bloomlibrary.org/v1/opds?src=prod&lang=en` at least five times in a row, then
+  again with `&epub=true`. Every answer has to be a 200 whose feed ends in `</feed>` and has no
+  `rel="next"` link; without `epub`, it has about 12,200 entries. The function's logs (Supabase
+  dashboard → Edge Functions → `opds` → Logs) must show neither `Memory limit exceeded` nor
+  `CPU Time exceeded`. Afterwards, unset the variable on staging.
 - Only the worker may call the function (see "Only the worker may call a function" in §4).
 - Cutover steps for `opds`, in order: set `OPDS_PAGE_SIZE=100000` on the production Supabase
   project; request a production feed once directly from the function (before the worker routes

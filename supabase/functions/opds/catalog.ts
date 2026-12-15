@@ -1,4 +1,4 @@
-import BookEntry from "./bookentry.ts";
+import BookEntry, { kBookFieldsForEntry } from "./bookentry.ts";
 import BloomParseServer, { ApiAccount } from "../_shared/BloomParseServer.ts";
 import {
   DefaultEnvironment,
@@ -39,6 +39,12 @@ export function readOpdsPageSize(value: string | undefined): number {
 export const OPDS_PAGE_SIZE = readOpdsPageSize(Deno.env.get("OPDS_PAGE_SIZE"));
 // once per function instance, so that a deploy's page size can be checked in its logs
 console.log(`opds: page size ${OPDS_PAGE_SIZE}`);
+
+// The most books that one Parse query gets for a feed. A page with more books
+// than this is built from several queries, one after another, so that the
+// function never holds the Parse records of a whole page: Supabase stops a
+// function that uses more than 256 MB of memory or 2 s of CPU.
+export const kBooksPerQuery = 2000;
 
 // The base for the fs links we generate, e.g. "https://api.bloomlibrary.org/v1":
 // the feed's URL up to its "/v1" path segment. A request that did not come
@@ -412,29 +418,35 @@ export default class Catalog {
     apiBaseUrl: string,
     pageSize: number
   ): Promise<{ entries: string; hasMore: boolean }> {
-    // Ask for one book more than a page holds: if it comes back, there is a next page.
-    const books = await parseServer.getBooksForCatalog(
-      params.lang,
-      params.tag,
-      embargoDays,
-      (page - 1) * pageSize,
-      pageSize + 1,
-      BookEntry.getCatalogConditions(!!params.epub, params.lang)
-    );
-    const hasMore = books.length > pageSize;
-    const entries = books
-      .slice(0, pageSize)
-      .map((book) =>
-        BookEntry.getOpdsEntryForBook(
-          book,
-          !!params.epub,
-          params.lang || "",
-          params.ref || "",
-          parseServer.getEnvironment(),
-          apiBaseUrl
+    let entries = "";
+    let hasMore = true;
+    for (let done = 0; hasMore && done < pageSize; done += kBooksPerQuery) {
+      const count = Math.min(kBooksPerQuery, pageSize - done);
+      // Ask for one book more than we will use: if it comes back, there are more books.
+      const books = await parseServer.getBooksForCatalog(
+        params.lang,
+        params.tag,
+        embargoDays,
+        (page - 1) * pageSize + done,
+        count + 1,
+        BookEntry.getCatalogConditions(!!params.epub, params.lang),
+        kBookFieldsForEntry
+      );
+      hasMore = books.length > count;
+      entries += books
+        .slice(0, count)
+        .map((book) =>
+          BookEntry.getOpdsEntryForBook(
+            book,
+            !!params.epub,
+            params.lang || "",
+            params.ref || "",
+            parseServer.getEnvironment(),
+            apiBaseUrl
+          )
         )
-      )
-      .join("");
+        .join("");
+    }
     return { entries, hasMore };
   }
 }

@@ -11,6 +11,7 @@ import Catalog, {
 import BookEntry, {
   getLevelText,
   getNumberValueFromTags,
+  kBookFieldsForEntry,
 } from "../opds/bookentry.ts";
 
 // Match the Azure unit tests: ignore XML namespaces so elements are plain tags.
@@ -474,6 +475,7 @@ testRequiringSecrets({
 
 import {
   getApiBaseUrl,
+  kBooksPerQuery,
   kDefaultOpdsPageSize,
   OPDS_PAGE_SIZE,
   readOpdsPageSize,
@@ -559,10 +561,26 @@ function meetsConditions(book: any, where: Record<string, any>): boolean {
   });
 }
 
+// `book` as Parse sends it when a query names the fields it wants in `keys`:
+// those fields, a dotted one reaching into the elements of an array, and the
+// few that Parse always sends. Without `keys`, the whole book.
+function withOnlyKeys(book: any, keys: string | undefined): any {
+  if (keys === undefined) return book;
+  const kept: any = {};
+  for (const key of ["objectId", "createdAt", "updatedAt", ...keys.split(",")]) {
+    const [field, subfield] = key.split(".");
+    if (book[field] === undefined) continue;
+    kept[field] = subfield
+      ? book[field].map((item: any) => ({ [subfield]: item[subfield] }))
+      : book[field];
+  }
+  return kept;
+}
+
 // Stands in for Parse's books and language queries while `fn` runs, with
 // `options.books` as the books table (by default kFakeBooks). The books query
 // keeps the books that meet the feed's conditions (see
-// meetsCatalogConditions). The language
+// meetsCatalogConditions), with the fields it asks for. The language
 // query finds no languages unless `options.languages` answers it instead, and
 // the books query answers after `options.booksDelayMs`, if given. Like
 // MongoDB, it sorts by the keys in `order` and breaks remaining ties in an
@@ -610,7 +628,11 @@ async function withFakeParse(
     });
     const skip = Number(query.skip ?? 0);
     const limit = Number(query.limit ?? 100);
-    const response = Response.json({ results: sorted.slice(skip, skip + limit) });
+    const response = Response.json({
+      results: sorted
+        .slice(skip, skip + limit)
+        .map((book) => withOnlyKeys(book, query.keys)),
+    });
     return options.booksDelayMs === undefined
       ? Promise.resolve(response)
       : new Promise((resolve) =>
@@ -1158,14 +1180,19 @@ Deno.test("opds - the root's 'All books' link drops the ePUB filter", async () =
   assert(!allBooks.includes("epub="), allBooks);
 });
 
-Deno.test("opds - paging: by default a feed pages with OPDS_PAGE_SIZE", async () => {
-  // more books than the default page size
-  const books = Array.from({ length: 1234 }, (_, i) => {
+// `count` books that every feed lists, in the feed's order.
+function makeBooks(count: number): any[] {
+  return Array.from({ length: count }, (_, i) => {
     const book = makeTestBook();
-    book.objectId = `big${String(i).padStart(5, "0")}`;
+    book.objectId = `many${String(i).padStart(5, "0")}`;
     book.bookInstanceId = `instance-${book.objectId}`;
     return book;
   });
+}
+
+Deno.test("opds - paging: by default a feed pages with OPDS_PAGE_SIZE", async () => {
+  // more books than the default page size
+  const books = makeBooks(1234);
   let xml = "";
   const queries = await withFakeParse(async () => {
     xml = await Catalog.getCatalog("https://example.org/v1/opds", { lang: "en" } as any);
@@ -1174,8 +1201,73 @@ Deno.test("opds - paging: by default a feed pages with OPDS_PAGE_SIZE", async ()
   assertEquals(linkHref(xml, "next") !== undefined, books.length > OPDS_PAGE_SIZE);
   assertEquals(
     queries.map((q) => [q.skip, q.limit]),
-    [[0, OPDS_PAGE_SIZE + 1]]
+    [[0, Math.min(OPDS_PAGE_SIZE, kBooksPerQuery) + 1]]
   );
+  assertEquals(queries[0].keys, kBookFieldsForEntry.join(","));
+});
+
+Deno.test("opds - a page of more books than one query gets holds each book once, in order", async () => {
+  const q = kBooksPerQuery;
+  const cases: {
+    books: number;
+    pageSize: number;
+    page?: number;
+    listed: [number, number]; // the first book on the page, and the one after its last
+    queries: [number, number][]; // each query's skip and limit
+    next: boolean;
+  }[] = [
+    // the whole feed on one page, the last query only partly filled
+    { books: 2 * q + 5, pageSize: 100000, listed: [0, 2 * q + 5], queries: [[0, q + 1], [q, q + 1], [2 * q, q + 1]], next: false },
+    // the last book is the last one its query may use: no query for nothing
+    { books: 2 * q, pageSize: 100000, listed: [0, 2 * q], queries: [[0, q + 1], [q, q + 1]], next: false },
+    // the page ends partway through a query, with books left for the next page
+    { books: 2 * q, pageSize: q + 10, listed: [0, q + 10], queries: [[0, q + 1], [q, 11]], next: true },
+    // a later page starts where the one before it ended
+    { books: 2 * q, pageSize: q + 10, page: 2, listed: [q + 10, 2 * q], queries: [[q + 10, q + 1]], next: false },
+  ];
+  for (const { books: count, pageSize, page, listed, queries, next } of cases) {
+    const books = makeBooks(count);
+    let xml = "";
+    const asked = await withFakeParse(async () => {
+      xml = await getPage({ lang: "en", page }, pageSize);
+    }, { books });
+    const message = `${count} books, page ${page ?? 1} of ${pageSize}`;
+    assertEquals(entryIds(xml), instanceIds(books.slice(...listed)), message);
+    assertEquals(asked.map((a) => [a.skip, a.limit]), queries, message);
+    assertEquals(linkHref(xml, "next") !== undefined, next, message);
+  }
+});
+
+Deno.test("opds - the fields the feed asks Parse for are all that an entry uses", async () => {
+  // a book with a value in every field that can change its entry
+  const full = {
+    ...makeTestBook(),
+    authors: ["A. Author"],
+    bloomPUBVersion: 1,
+    internetLimits: null,
+    languages: ["tpi", "en"], // not langPointers' languages, so that a feed using the wrong one shows
+    published: "2020-01-02",
+    publisher: "A Publisher",
+    summary: "A summary",
+    show: {
+      pdf: { langTag: "fil" },
+      epub: { harvester: true, langTag: "fil" },
+      bloomReader: { harvester: true },
+      readOnline: { harvester: true },
+      bloomSource: { harvester: true },
+    },
+  };
+  // and one whose languages come from `languages`, with the ePUB's from there too
+  const noPointers = { ...full, langPointers: undefined, show: { epub: { harvester: true } } };
+  for (const book of [full, noPointers]) {
+    const onlyAskedFor = withOnlyKeys(book, kBookFieldsForEntry.join(","));
+    for (const [lang, epub] of [["fil", false], ["", false], ["", true]] as const) {
+      const entryFor = (record: any) =>
+        withLogged("error", () => BookEntry.getOpdsEntryForBook(record, epub, lang, ""));
+      // the same entry, and no error that the feed should leave the book out
+      assertEquals(entryFor(onlyAskedFor), [entryFor(book)[0], []]);
+    }
+  }
 });
 
 Deno.test("opds - the page size comes from OPDS_PAGE_SIZE, 500 when it is unset or bad", () => {

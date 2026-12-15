@@ -19,9 +19,36 @@ import {
 // Who can say whether to show an artifact, the first with an opinion deciding.
 const kJudges = ["user", "librarian", "harvester"];
 
+// The fields of a book that this file and fsLinks.ts read, besides the objectId
+// and updatedAt that Parse always sends. The feed asks Parse for no others,
+// because whole records are more than twice the size, so a field that an entry
+// starts to use has to be added here.
+export const kBookFieldsForEntry = [
+  "allTitles",
+  "authors",
+  "baseUrl",
+  "bloomPUBVersion",
+  "bookInstanceId",
+  "copyright",
+  "draft",
+  "harvestStartedAt",
+  "harvestState",
+  "inCirculation",
+  "internetLimits",
+  "langPointers.isoCode",
+  "languages",
+  "license",
+  "published",
+  "publisher",
+  "show",
+  "summary",
+  "tags",
+  "title",
+];
+
 // This static class wraps methods for getting OPDS entry XML text for books in Bloom Library.
-// The "book: any" argument found in many of these methods contains the complete parse books table
-// data for one book, with uploader and langPointers fully dereferenced.
+// The "book: any" argument found in many of these methods is one book's record in the parse books
+// table, with at least the fields in kBookFieldsForEntry.
 export default class BookEntry {
   // Generate an OPDS entry for the given book and return it as a string with an XML <entry>
   // element. Which books a feed lists is decided by the catalog's query (getCatalogConditions);
