@@ -12,9 +12,8 @@ const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-ca
 
 // The most books (Parse records) on one page of an acquisition feed. Paging is
 // done in the Parse query (see BloomParseServer.getBooksForCatalog), so this
-// bounds the Parse load and the response size of one request. A page can hold
-// fewer entries than this, because BookEntry leaves out some of the books that
-// the query returns (unharvested, restricted, no ePUB in an ePUB feed...).
+// bounds the Parse load and the response size of one request. Every page but
+// the last holds this many entries (see BookEntry.getCatalogConditions).
 // It comes from the OPDS_PAGE_SIZE environment variable, 500 when that is
 // unset. Production sets 100000, the limit of Azure's catalog query, so that no
 // feed is split and a client that does not follow "next" links sees every
@@ -419,7 +418,8 @@ export default class Catalog {
       params.tag,
       embargoDays,
       (page - 1) * pageSize,
-      pageSize + 1
+      pageSize + 1,
+      BookEntry.getCatalogConditions(!!params.epub, params.lang)
     );
     const hasMore = books.length > pageSize;
     const entries = books

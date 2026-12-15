@@ -350,26 +350,38 @@ same daily 22:30 UTC schedule — but the port changed several things:
   midnight UTC 7 days out, and an HMAC with a secret only the worker holds). On each download
   the worker will check the token, count the download against that account, and let a valid
   token past bot rule A. Thumbnail links stay unsigned.
-- Status: **implemented, routed on staging only** (`supabase/functions/opds/`, BL-17460). XML generation,
-  book filtering, and api-account gating are ported verbatim (the `entities` npm dependency
+- Status: **implemented, routed on staging only** (`supabase/functions/opds/`, BL-17460). XML generation
+  and api-account gating are ported verbatim (the `entities` npm dependency
   replaced by the shared `escapeMarkup`, which leaves non-ASCII characters as UTF-8). Unlike
   Azure, an unknown `src=` gets a 400 instead of silently meaning production, and four Azure
   feed bugs are fixed: a tag-only ePUB feed takes any ePUB (Azure's is always empty), the account
   comments hold no `--`, language facets escape their names, and the root's "All books" link drops
-  `epub=true`. Links use the public URL that the worker passes
+  `epub=true`. Also unlike Azure: `epub=false` and `epub=0` turn the ePUB filter off (Azure took any
+  value as on), a tag feed's self and start links keep its `tag=` (Azure dropped it), and a `lang=`
+  or `tag=` holding `"&<` gives a valid feed (Azure answered 500). Links use the public URL that the worker passes
   in `X-Bloom-Public-Url`. Acquisition feeds can be paged in the Parse query (`page=`, 1-based,
-  ordered by title, then `objectId`) with RFC 5005 `first`/`previous`/`next` links. The page size
+  ordered by title, then `objectId`) with RFC 5005 `first`/`previous`/`next` links. The query
+  alone decides which books a feed lists (`BookEntry.getCatalogConditions`: not a draft, in
+  circulation, harvested, not restricted, not awaiting review, files in a known bucket, and for an
+  ePUB feed an ePUB to show in the feed's language), so every page but the last is full; a book
+  that the query should have left out still gets its entry, with an
+  `opds: the catalog query returned book …` error in the log; otherwise a language
+  with few ePUBs in it, such as Tok Pisin, gets empty pages. The page size
   comes from the `OPDS_PAGE_SIZE` environment variable, 500 when it is unset; a value that is not a
   positive whole number also gives 500, with a warning in the log. Production sets 100000, the
   limit of Azure's catalog query, so that no feed is split and a client that does not follow
   `next` links sees no change; it will be unset, giving 500, once the api key holders have been
-  told to follow `next` links. Staging leaves it unset, so paging can be tested there. Each
+  told to follow `next` links. Staging also sets 100000 (since 2026-12-14; unset it there to test
+  paging). Each
   function instance logs `opds: page size <n>` once, as it starts. Staging's
   `SUPABASE_FUNCTIONS` lists `opds`, so `staging-api.bloomlibrary.org/v1/opds` reaches the
   function; production's does not, so production stays on Azure until cutover, which waits for
   the worker's edge cache of feed pages and its per-account rate limits (the egress
-  prerequisite below), and the output diff against Azure (`lang`/`tag`/`epub`/`src` matrix)
-  still needs to run on staging.
+  prerequisite below). The output diff against Azure (`lang`/`tag`/`epub`/`src`/`key` matrix) ran
+  on staging on 2026-12-14 (BL-17460): every entry both sides list is identical, and
+  paged feeds add up to Azure's entries with none missing or repeated. Supabase serves a
+  function's GET responses as `text/plain` (see "HTML on `*.supabase.co`"), so the worker
+  re-serves `opds`'s feeds as `application/xml; charset=utf-8`, as Azure did (`asOpdsFeed`).
 - Cutover steps for `opds`, in order: set `OPDS_PAGE_SIZE=100000` on the production Supabase
   project; request a production feed once through the function, then check its logs (Supabase
   dashboard → Edge Functions → `opds` → Logs) for `opds: page size 100000`. A log line reading

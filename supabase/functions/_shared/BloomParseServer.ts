@@ -1,6 +1,12 @@
 import { Environment } from "./utils.ts";
 import { uploadS3BucketFor } from "./buckets.ts";
 
+// A Parse query condition on a pointer to a language (or an array of them)
+// that matches the languages with this isoCode.
+export function languageInQuery(isoCode: string) {
+  return { $inQuery: { where: { isoCode }, className: "language" } };
+}
+
 export type User = {
   objectId: string;
   email: string;
@@ -413,18 +419,20 @@ export default class BloomParseServer {
     return await this.createLanguage(langJson);
   }
 
-  // Get one page of the books in circulation that fit the current parameters:
+  // Get one page of the books that fit the current parameters:
   // the `limit` books after the first `skip`, in an order that is the same on
   // every request (title, then the unique objectId), so that consecutive pages
   // neither repeat nor skip a book. The paging is done by Parse so that no
-  // request loads a whole language. Further filtering may be needed, but the
-  // query's filters reduce the transfer considerably.
+  // request loads a whole language. `conditions` are more query conditions,
+  // all of which the books must meet (e.g. the feed's own, from
+  // BookEntry.getCatalogConditions).
   public async getBooksForCatalog(
     desiredLang: string | undefined,
     tag: string | undefined,
     embargoDays: number,
     skip: number,
-    limit: number
+    limit: number,
+    conditions: Record<string, unknown>[]
   ): Promise<any[]> {
     // One day less than the embargo, to make sure we get all books from the
     // last day (since we're using less than or equal to the truncated date).
@@ -435,15 +443,11 @@ export default class BloomParseServer {
       .split("T")[0];
 
     const where: Record<string, unknown> = {
-      inCirculation: true,
-      draft: false,
+      ...(conditions.length ? { $and: conditions } : {}),
       createdAt: { $lte: { __type: "Date", iso: newestDateString } },
     };
 
-    if (desiredLang)
-      where.langPointers = {
-        $inQuery: { where: { isoCode: desiredLang }, className: "language" },
-      };
+    if (desiredLang) where.langPointers = languageInQuery(desiredLang);
 
     if (tag) {
       // Note on querying tags, which is an array type. https://docs.parseplatform.org/rest/guide/#queries-on-array-values
@@ -519,12 +523,7 @@ export default class BloomParseServer {
     url.searchParams.append(
       "where",
       JSON.stringify({
-        langPointers: {
-          $inQuery: {
-            where: { isoCode: languageTag },
-            className: "language",
-          },
-        },
+        langPointers: languageInQuery(languageTag),
         rebrand: false,
         inCirculation: true,
         draft: false,

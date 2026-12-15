@@ -16,7 +16,7 @@ const kSupabaseHost = "project.supabase.co";
 const kWorkerSecret = "test-worker-secret";
 const env: Record<string, unknown> = {
   // The functions these tests route to Supabase.
-  SUPABASE_FUNCTIONS: ["fs", "social", "subscriptionInfo"],
+  SUPABASE_FUNCTIONS: ["fs", "social", "subscriptionInfo", "opds"],
   SUPABASE_FUNCTIONS_HOST: kSupabaseHost,
   BLOOM_WORKER_SECRET: kWorkerSecret,
 };
@@ -499,6 +499,34 @@ Deno.test({
     await withFetch(supabaseTextPlain("Please pass a link", 400), null, async () => {
       const response = await get("/v1/social?bookId=x");
       assertEquals(response.status, 400);
+      assertEquals(response.headers.get("content-type"), "text/plain");
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - serves a feed as XML, without the page sandbox",
+  fn: async () => {
+    const feed = '<?xml version="1.0" encoding="UTF-8"?><feed/>';
+    await withFetch(supabaseTextPlain(feed, 200), null, async () => {
+      const response = await get("/v1/opds?lang=fr");
+      assertEquals(response.status, 200);
+      assertEquals(
+        response.headers.get("content-type"),
+        "application/xml; charset=utf-8"
+      );
+      assertEquals(response.headers.get("content-security-policy"), null);
+      assertEquals(await response.text(), feed);
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - leaves error messages as plain text",
+  fn: async () => {
+    await withFetch(supabaseTextPlain("Keys are of the form ...", 403), null, async () => {
+      const response = await get("/v1/opds?key=foo");
+      assertEquals(response.status, 403);
       assertEquals(response.headers.get("content-type"), "text/plain");
     });
   },
