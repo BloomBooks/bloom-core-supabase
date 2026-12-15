@@ -1195,3 +1195,30 @@ Deno.test("opds - the page size comes from OPDS_PAGE_SIZE, 500 when it is unset 
   assertStringIncludes(warnings[0], 'OPDS_PAGE_SIZE "abc"');
   assertEquals(kDefaultOpdsPageSize, 500);
 });
+
+// --- the whole function, as index.ts serves it (workerOnly-test.ts checks that
+// it refuses a missing or wrong secret) ---
+
+import { workerOnly } from "../_shared/workerOnly.ts";
+import { handleOpdsRequest } from "../opds/handler.ts";
+
+Deno.test("opds - answers with the feed when the worker secret is right", async () => {
+  const kWorkerSecret = "opds-test-worker-secret";
+  const previous = Deno.env.get("BLOOM_WORKER_SECRET");
+  Deno.env.set("BLOOM_WORKER_SECRET", kWorkerSecret);
+  try {
+    const bookQueries = await withFakeParse(async () => {
+      const response = await workerOnly(handleOpdsRequest)(
+        new Request("https://project.supabase.co/functions/v1/opds?lang=en", {
+          headers: { "x-bloom-worker-secret": kWorkerSecret },
+        })
+      );
+      assertEquals(response.status, 200);
+      assertStringIncludes(await response.text(), "<entry>");
+    });
+    assert(bookQueries.length > 0);
+  } finally {
+    if (previous === undefined) Deno.env.delete("BLOOM_WORKER_SECRET");
+    else Deno.env.set("BLOOM_WORKER_SECRET", previous);
+  }
+});

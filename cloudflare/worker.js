@@ -28,13 +28,15 @@
  * the file on S3; this worker follows that redirect itself and streams the file
  * to the client (see handleFs). Edge Function response bytes count as Supabase
  * egress, which proxying files through the function exhausted; Cloudflare
- * carries them without egress fees. fs only answers requests carrying the
- * BLOOM_WORKER_SECRET this worker adds (see supabaseHeaders). The function
+ * carries them without egress fees. The function
  * and this worker must therefore be deployed together (worker first; see
  * README.md). Files whose version fs reports are cached here (see handleFs).
  *
  * social is special too: its page is re-served as HTML (see asSocialPage).
  * So is opds: its feeds are re-served as XML (see asOpdsFeed).
+ *
+ * Every function we proxy to answers only requests carrying the
+ * BLOOM_WORKER_SECRET that this worker adds (see supabaseHeaders).
  *
  * /v1/gateway/{service} is not proxied anywhere: the worker itself calls a
  * service we hold a key for (Pixabay so far), caching results in KV. See
@@ -201,9 +203,10 @@ function textResponse(body, status, cors) {
 //   reconstruct it in links it generates (e.g. og:url). A custom header is
 //   used rather than X-Forwarded-Host because Supabase's edge strips
 //   proxy-managed forwarding headers before the function sees them.
-// - X-Bloom-Worker-Secret: proves the request came through this worker. fs
-//   refuses requests without it, so calling the Supabase URL directly can't
-//   reveal S3 addresses (which can contain uploader emails). It comes from the
+// - X-Bloom-Worker-Secret: proves the request came through this worker. The
+//   functions refuse requests without it, so calling a Supabase URL directly
+//   can't skip Cloudflare's firewall rules, or reveal the S3 addresses that fs
+//   gives us (they can contain uploader emails). It comes from the
 //   BLOOM_WORKER_SECRET worker secret; any value the client sent is replaced,
 //   or removed if the secret isn't configured. Never forwarded to S3.
 function supabaseHeaders(publicUrl, env) {
