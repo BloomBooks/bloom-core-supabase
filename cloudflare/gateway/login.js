@@ -16,14 +16,16 @@
  * effect within LOGIN_CACHE_SECONDS, or at once if the user's `login:` keys
  * (which the gateway logs beside the user id) are deleted too.
  *
- * Everything that knows about Parse is in this file, so that it can be
- * replaced when Parse is retired.
+ * Everything that knows about Parse users is in this file (and the servers
+ * in ../parse.js), so that it can be replaced when Parse is retired. It
+ * needs only a KV namespace, not the gateway, so other routes can use it.
  *
  * The token can upload as the user. It must never be logged, put in a
  * response, or used as a KV key; only its hash is.
  */
 
-import { readKv, sha256Hex, writeKvLater } from "./kv.js";
+import { readKv, sha256Hex, writeKvLater } from "../kv.js";
+import { parseFetch } from "../parse.js";
 
 export const SESSION_TOKEN_HEADER = "X-Bloom-Session-Token";
 export const PARSE_ENV_HEADER = "X-Bloom-Parse-Env";
@@ -36,33 +38,12 @@ const LOGIN_CACHE_SECONDS = 60 * 60;
 // Parse's error code for a session token it doesn't accept.
 const PARSE_INVALID_SESSION_TOKEN = 209;
 
-// The Parse servers: production, and the sandbox behind dev.bloomlibrary.org.
-// The app ids are public; Bloom Library's web pages send them.
-export const PARSE_SERVERS = {
-  prod: {
-    url: "https://server.bloomlibrary.org/parse",
-    appId: "R6qNTeumQXjJCMutAJYAwPtip1qBulkFyLefkCE5",
-  },
-  dev: {
-    url: "https://dev-server.bloomlibrary.org/parse",
-    appId: "yrXftBF6mbAuVu3fO6LnhCJiHxZPIdE7gl1DUVGR",
-  },
-};
-
 // Asks Parse who the token belongs to. Returns { userId }, { invalid: true }
 // when Parse refuses the token, or { error } when Parse can't answer.
 async function askParse(parseEnv, token) {
-  const server = PARSE_SERVERS[parseEnv];
   let response;
   try {
-    response = await fetch(`${server.url}/users/me`, {
-      headers: {
-        Accept: "application/json",
-        "X-Parse-Application-Id": server.appId,
-        "X-Parse-Session-Token": token,
-      },
-      redirect: "manual",
-    });
+    response = await parseFetch(parseEnv, "users/me", { sessionToken: token });
   } catch (err) {
     return { error: `Parse request failed: ${err?.name}` };
   }

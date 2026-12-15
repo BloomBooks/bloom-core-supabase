@@ -15,6 +15,7 @@ import {
   getThumbnailUrl,
   getUploadBaseUrl,
 } from "./fsLinks.ts";
+import { addSuffix, LinkSuffix } from "./linkSuffix.ts";
 
 // Who can say whether to show an artifact, the first with an opinion deciding.
 const kJudges = ["user", "librarian", "harvester"];
@@ -59,7 +60,7 @@ export default class BookEntry {
     book: any,
     epubOnly: boolean,
     desiredLang: string,
-    referrerTag: string,
+    linkSuffix: LinkSuffix | undefined,
     env?: Environment,
     apiBaseUrl: string = DefaultApiBaseUrl
   ): string {
@@ -102,7 +103,7 @@ export default class BookEntry {
     entry += makeDCElementOrEmpty("license", book.license);
 
     entry = entry + BookEntry.getLanguageFields(book, epubOnly, desiredLang);
-    const links = BookEntry.getLinkElements(book, referrerTag, env, apiBaseUrl);
+    const links = BookEntry.getLinkElements(book, linkSuffix, env, apiBaseUrl);
     if (links.length == 0) {
       // only a book in no known bucket has no links. An entry without any links is
       // useless, can mess up clients, and is probably not valid OPDS.
@@ -265,7 +266,7 @@ export default class BookEntry {
 
   private static getLinkElements(
     book: any,
-    referrerTag: string,
+    linkSuffix: LinkSuffix | undefined,
     env: Environment | undefined,
     apiBaseUrl: string
   ): string {
@@ -291,7 +292,7 @@ export default class BookEntry {
         "Image",
         imageHref,
         imageType,
-        referrerTag,
+        linkSuffix,
         "http://opds-spec.org/image"
       );
     }
@@ -307,7 +308,7 @@ export default class BookEntry {
         "ePUB",
         epubLink,
         "application/epub+zip",
-        referrerTag,
+        linkSuffix,
         undefined,
         BookEntry.getLangTagForArtifact(book, "epub")
       );
@@ -326,7 +327,7 @@ export default class BookEntry {
         "PDF",
         `${uploadBaseUrl}/${name}.pdf`,
         "application/pdf",
-        referrerTag,
+        linkSuffix,
         undefined,
         BookEntry.getLangTagForArtifact(book, "pdf")
       );
@@ -343,7 +344,7 @@ export default class BookEntry {
         "bloomPUB",
         `${harvestBaseUrl}/${name}.${fileExt}`,
         "application/bloompub+zip",
-        referrerTag
+        linkSuffix
       );
     }
     if (
@@ -354,7 +355,7 @@ export default class BookEntry {
         "Read On Bloom Library",
         `${blorgRoot}/player/${book.objectId}`,
         "text/html",
-        referrerTag
+        linkSuffix
       );
     }
     if (
@@ -365,7 +366,7 @@ export default class BookEntry {
         "bloomSource",
         `${harvestBaseUrl}/${name}.bloomSource`,
         "application/bloomSource+zip",
-        referrerTag
+        linkSuffix
       );
     }
 
@@ -373,7 +374,7 @@ export default class BookEntry {
       "Bloom Library Page",
       `${blorgRoot}/book/${book.objectId}`,
       "text/html",
-      referrerTag
+      linkSuffix
     );
     return links; // may be an empty string if there are no artifacts we can link to
   }
@@ -382,19 +383,11 @@ export default class BookEntry {
     title: string,
     url: string,
     mimeType: string,
-    referrerTag: string,
+    linkSuffix: LinkSuffix | undefined,
     specialRel?: string,
     langTag?: string
   ): string {
-    if (referrerTag && referrerTag.startsWith("http"))
-      throw new Error(`Referrer tag, ${referrerTag} looks like a rel or href.`);
-
-    let href = url;
-    if (referrerTag) {
-      // handle some future case where the href already has properties, or the current case where it doesn't.
-      href += href.indexOf("?") > -1 ? "&amp;" : "?";
-      href += `ref=${encodeURIComponent(referrerTag)}`;
-    }
+    const href = addSuffix(url, linkSuffix);
 
     let hrefLangAttr = "";
     if (langTag) {

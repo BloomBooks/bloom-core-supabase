@@ -4,10 +4,9 @@ This document is the plan for migrating the Bloom Library API from
 [bloom-azure-functions](https://github.com/BloomBooks/bloom-azure-functions) (Azure Functions,
 Node/TypeScript) to this repo (Supabase Edge Functions, Deno/TypeScript).
 
-Status as of December 2026: **`fs` and `social` are migrated** and serve production traffic
+Status as of December 2026: **`fs`, `social` and `opds` are migrated** and serve production traffic
 through the proxying Cloudflare Worker (Phase 0.5, deployed 2026-07-10; `social` moved
-2026-12-02). `opds` is on production's list too, and moves when the production worker is deployed
-with that list (see Phase 4). Everything else still runs on Azure. Since October 2026 the `fs` function only redirects to S3 and the
+2026-12-02, `opds` 2026-12-15). Everything else still runs on Azure. Since October 2026 the `fs` function only redirects to S3 and the
 worker carries the file bytes, to stay within the Supabase egress quota (see Phase 0).
 
 ---
@@ -333,27 +332,29 @@ same daily 22:30 UTC schedule — but the port changed several things:
 - Needs `BLOOM_PARSE_CATALOG_SERVICE_PASSWORD` (+ unit-test API-account id for tests), and
   `OPDS_PAGE_SIZE=100000` on production only (see the §4 secrets checklist).
 - **Egress** (see [§4 Supabase egress and invocation budget](#supabase-egress-and-invocation-budget)).
-  OPDS is the riskiest remaining function for egress. Its responses average **~370 KB**, it
+  OPDS is the riskiest function for egress. Its responses average **~370 KB**, it
   served 3.8 GB in 30 days (worst day 1.2 GB, a crawl on 2026-10-21), and its traffic is mostly
   automated (headless Chrome, `curl`, crawlers). A crawler at one request per second would add
-  ~30 GB/day of Supabase egress, the same shape as the October `fs` overage. Cutover does not wait
+  ~30 GB/day of Supabase egress, the same shape as the October `fs` overage. Cutover did not wait
   for a feed cache or limits in the worker, because Cloudflare's "OPDS requires a key" firewall
-  rule already stops requests with no `key=` in the URL on `api.bloomlibrary.org`. (The rule does
-  not check that the key is a real one.) These will cut the egress further:
+  rule already stops requests with no `key=` in the URL on `api.bloomlibrary.org`, in capitals too.
+  (The rule does not check that the key is a real one.) These cut the egress further:
   - stop writing the API key into the feed's links, so the worker can cache **one shared copy**
     of each feed at the edge (with the key in every link, the cache has to be per key and only
     helps repeat fetches by the same client);
   - edge caching of feed responses in the worker (short TTL; cache only 200s);
   - rate limiting, and/or requiring an API account for every request.
 
-  The chosen design (not built yet; the "Phase 1 plan" in the BL-17460 discussion doc): the
-  function will write each `/v1/fs` download link with a placeholder for a token, the worker
-  will cache each feed page in that form for an hour, shared by all accounts, and on each
-  response it will put in one token for the requesting account (account id, an expiry at
-  midnight UTC 7 days out, and an HMAC with a secret only the worker holds). On each download
-  the worker will check the token, count the download against that account, and let a valid
-  token past bot rule A. Thumbnail links stay unsigned.
-- Status: **implemented, on the list of both workers** (`supabase/functions/opds/`, BL-17460). XML generation
+  The chosen design is the "Phase 1 plan" in the BL-17460 discussion doc. Its first part is
+  built (see `cloudflare/README.md`, "opds"): the worker checks each key itself, limits each
+  account, and caches one copy of each feed page for every account with the same embargo, with
+  placeholders where the account's key and referrer tag go. Still to come: the function will also write each `/v1/fs`
+  download link with a placeholder for a token, and on each response the worker will put in one
+  token for the requesting account (account id, an expiry at midnight UTC 7 days out, and an
+  HMAC with a secret only the worker holds), next to the key and tag. On each download the
+  worker will check the token, count the download against that account, and let a valid token
+  past bot rule A. Thumbnail links stay unsigned.
+- Status: **live in production since 2026-12-15 23:45 UTC, and on staging** (`supabase/functions/opds/`, BL-17460). XML generation
   and api-account gating are ported verbatim (the `entities` npm dependency
   replaced by the shared `escapeMarkup`, which leaves non-ASCII characters as UTF-8). Unlike
   Azure, an unknown `src=` gets a 400 instead of silently meaning production, and four Azure
@@ -377,32 +378,32 @@ same daily 22:30 UTC schedule — but the port changed several things:
   told to follow `next` links. Staging leaves it unset except to test big feeds.
   The function builds a page from Parse queries of at most 2000 books (`kBooksPerQuery`), one after
   another, and asks only for the fields that an entry uses, because Supabase stops a function at
-  256 MB of memory or 2 s of CPU. Each
-  function instance logs `opds: page size <n>` once, as it starts. The output diff against Azure (`lang`/`tag`/`epub`/`src`/`key` matrix) ran
-  on staging on 2026-12-14 (BL-17460): every entry both sides list is identical, and
-  paged feeds add up to Azure's entries with none missing or repeated. Supabase serves a
+  256 MB of memory or 2 s of CPU. Each function instance logs `opds: page size <n>` once, as it
+  starts: in production (Supabase dashboard → Edge Functions → `opds` → Logs) it has to read
+  100000; 500 means that the variable is missing or bad and that feeds are split.
+- The output diff against Azure (`lang`/`tag`/`epub`/`src`/`key` matrix) ran on staging on
+  2026-12-14 (BL-17460), before the worker checked keys: every entry both sides list is identical,
+  and paged feeds add up to Azure's entries with none missing or repeated. Supabase serves a
   function's GET responses as `text/plain` (see "HTML on `*.supabase.co`"), so the worker
-  re-serves `opds`'s feeds as `application/xml; charset=utf-8`, as Azure did (`asOpdsFeed`).
-- **Before production is switched, check a production-sized feed on staging:** set
-  `OPDS_PAGE_SIZE=100000` on the staging Supabase project and request
-  `https://staging-api.bloomlibrary.org/v1/opds?src=prod&lang=en` at least five times in a row, then
-  again with `&epub=true`. Every answer has to be a 200 whose feed ends in `</feed>` and has no
-  `rel="next"` link; without `epub`, it has about 12,200 entries. The function's logs (Supabase
-  dashboard → Edge Functions → `opds` → Logs) must show neither `Memory limit exceeded` nor
-  `CPU Time exceeded`. Afterwards, unset the variable on staging.
+  re-serves `opds`'s feeds, cached ones included, as `application/xml; charset=utf-8`, as Azure did
+  (`asOpdsFeed`). With the key check in the worker, two more things differ from Azure: a request
+  without a key is refused (401), where Azure served an anonymous feed; and the key and `ref` come
+  last in each navigation link, where Azure put them among the other parameters.
 - Only the worker may call the function (see "Only the worker may call a function" in §4).
-- Cutover steps for `opds`, in order: set `OPDS_PAGE_SIZE=100000` on the production Supabase
-  project; request a production feed once directly from the function (before the worker routes
-  `opds` there), sending the production worker secret in an `X-Bloom-Worker-Secret` header,
-  since the function answers 401 without it; then check its logs (Supabase
-  dashboard → Edge Functions → `opds` → Logs) for `opds: page size 100000`. A log line reading
-  500 means the variable is missing or bad, and production would split feeds: stop and fix it
-  before going on. Then deploy the production worker, whose `SUPABASE_FUNCTIONS` lists `opds`:
-  that deploy is the switch.
-- Rollback for `opds`: take it off production's `SUPABASE_FUNCTIONS` and redeploy the worker, or go
-  back to worker version `c140f596-ab5c-4006-8865-3f5571c94b7c`, the one live before the switch.
-  Once a later change to the worker has been deployed, use the first way, because going back to
-  that version would undo the later change too.
+- **Check a production-sized feed on staging before a change to `opds` goes to production:** set
+  `OPDS_PAGE_SIZE=100000` on the staging Supabase project and request
+  `https://staging-api.bloomlibrary.org/v1/opds?src=prod&lang=en&key=<key>` at least five times in a
+  row, then again with `&epub=true`. Every answer has to be a 200 whose feed ends in `</feed>` and has no
+  `rel="next"` link; without `epub`, it has about 12,200 entries. The worker's cache answers a
+  repeated URL without asking the function, so add `&minimalnavlinks=1`, then `=2` and so on (they
+  all mean true) to reach the function each time. The function's logs must show neither
+  `Memory limit exceeded` nor `CPU Time exceeded`. Afterwards, unset the variable on staging.
+- Deploying the worker's key check, limit and feed cache, on staging first and then on production:
+  the steps and the order are in `cloudflare/README.md` ("opds", "Setting it up"). In short, the
+  function goes first and the worker right after it.
+- Rollback for `opds`: Azure's `opds` function has been disabled in production and staging since
+  2026-12-16, so first Andrew has to enable it in the Azure portal. Then take `opds` off
+  production's `SUPABASE_FUNCTIONS` and redeploy the worker, which sends it back to Azure.
 
 ### Phase 5 — `stats` (read-only, adds the Postgres dependency)
 - Calls stored procedures in the analytics Postgres DB (read-only user), sometimes seeding a
@@ -629,7 +630,7 @@ operational, in this order:
    Azure `dailyTimer` is disabled (see Phase 6 above). No `refresh_log` table was needed — the
    watchdog reads pg_cron's own run history through that function.
 7. **Provision production secrets** (including `OPDS_PAGE_SIZE=100000`, whose logged value
-   Phase 4's cutover steps check) and repeat the per-function worker extension on
+   Phase 4's status says how to check) and repeat the per-function worker extension on
    `api.bloomlibrary.org` (step 4's list).
 8. **Decommission** Azure per the checklist above.
 

@@ -1,7 +1,8 @@
 /**
- * Small helpers for the gateway's KV namespace, shared by the pipeline's
- * response cache and the login step. A KV failure never fails a request:
- * reads and writes that fail are logged and otherwise ignored.
+ * Small helpers for the worker's KV namespaces, shared by the gateway (its
+ * response cache and its login step) and the OPDS key check. A KV failure
+ * never fails a request: reads and writes that fail are logged and otherwise
+ * ignored.
  */
 
 // The hex SHA-256 of `text`, for KV keys that must not hold what they name.
@@ -21,7 +22,7 @@ export async function readKv(kv, key) {
   try {
     return await kv.get(key);
   } catch (err) {
-    console.error(`Gateway KV read failed: ${err?.message}`);
+    console.error(`KV read failed: ${err?.message}`);
     return undefined;
   }
 }
@@ -34,7 +35,7 @@ export function writeKvLater(kv, ctx, key, value, seconds) {
       try {
         await kv.put(key, value, { expirationTtl: seconds });
       } catch (err) {
-        console.error(`Gateway KV write failed: ${err?.message}`);
+        console.error(`KV write failed: ${err?.message}`);
       }
     })()
   );

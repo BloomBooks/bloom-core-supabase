@@ -13,6 +13,7 @@ import BookEntry, {
   getNumberValueFromTags,
   kBookFieldsForEntry,
 } from "../opds/bookentry.ts";
+import { referrerSuffix } from "../opds/linkSuffix.ts";
 
 // Match the Azure unit tests: ignore XML namespaces so elements are plain tags.
 setNeglectXmlNamespaces();
@@ -93,7 +94,7 @@ Deno.test("opds - a book the feed should leave out still gets its entry, with an
   const book = makeTestBook();
   book.harvestState = "New";
   const [xml, errors] = withLogged("error", () =>
-    BookEntry.getOpdsEntryForBook(book, false, "", "")
+    BookEntry.getOpdsEntryForBook(book, false, "", undefined)
   );
   assert(xml.startsWith("<entry>"));
   assertEquals(errors.length, 1);
@@ -103,13 +104,13 @@ Deno.test("opds - a book the feed should leave out still gets its entry, with an
 
 Deno.test("opds - a book the feed lists logs no error", () => {
   const [, errors] = withLogged("error", () =>
-    BookEntry.getOpdsEntryForBook(makeTestBook(), true, "fil", "")
+    BookEntry.getOpdsEntryForBook(makeTestBook(), true, "fil", undefined)
   );
   assertEquals(errors, []);
 });
 
 Deno.test("opds - entry contains expected artifact links", () => {
-  const xml = BookEntry.getOpdsEntryForBook(makeTestBook(), false, "", "");
+  const xml = BookEntry.getOpdsEntryForBook(makeTestBook(), false, "", undefined);
   assertStringIncludes(
     xml,
     `href="https://api.bloomlibrary.org/v1/fs/upload/${kTestBookId}/${titleInTheBaseUrl}.pdf"`
@@ -145,7 +146,7 @@ Deno.test("opds - filename survives a baseUrl ending in an encoded slash", () =>
   // or the generated links get an empty filename (e.g. ".../uploader/.pdf").
   const book = makeTestBook();
   book.baseUrl = `https://s3.amazonaws.com/BloomLibraryBooks/uploader/${titleInTheBaseUrl}%2f`;
-  const xml = BookEntry.getOpdsEntryForBook(book, false, "", "");
+  const xml = BookEntry.getOpdsEntryForBook(book, false, "", undefined);
   assertStringIncludes(
     xml,
     `href="https://api.bloomlibrary.org/v1/fs/upload/${kTestBookId}/${titleInTheBaseUrl}.pdf"`
@@ -161,7 +162,7 @@ Deno.test("opds - referrer tag is propagated to links", () => {
     makeTestBook(),
     false,
     "",
-    "example tag"
+    referrerSuffix("example tag")
   );
   assertStringIncludes(xml, "ref=example%20tag");
 });
@@ -169,28 +170,28 @@ Deno.test("opds - referrer tag is propagated to links", () => {
 Deno.test("opds - no PDF link when the artifact does not exist", () => {
   const book = makeTestBook();
   book.show.pdf.exists = false;
-  const xml = BookEntry.getOpdsEntryForBook(book, false, "", "");
+  const xml = BookEntry.getOpdsEntryForBook(book, false, "", undefined);
   assert(!xml.includes(`title="PDF"`));
 });
 
 Deno.test("opds - user opinion beats harvester opinion", () => {
   const book = makeTestBook();
   book.show.epub = { harvester: true, user: false };
-  const xml = BookEntry.getOpdsEntryForBook(book, false, "", "");
+  const xml = BookEntry.getOpdsEntryForBook(book, false, "", undefined);
   assert(!xml.includes(`title="ePUB"`));
 });
 
 Deno.test("opds - title selection honors desiredLang via allTitles", () => {
-  const xml = BookEntry.getOpdsEntryForBook(makeTestBook(), false, "fil", "");
+  const xml = BookEntry.getOpdsEntryForBook(makeTestBook(), false, "fil", undefined);
   assertStringIncludes(xml, "<title>Ang Buwan at ang Sombrero</title>");
-  const xmlNoLang = BookEntry.getOpdsEntryForBook(makeTestBook(), false, "", "");
+  const xmlNoLang = BookEntry.getOpdsEntryForBook(makeTestBook(), false, "", undefined);
   assertStringIncludes(xmlNoLang, "<title>my main title</title>");
 });
 
 Deno.test("opds - topic tag becomes a lowercased subject element", () => {
   const book = makeTestBook();
   book.tags = ["topic:Dogs", "computedLevel:3"];
-  const xml = BookEntry.getOpdsEntryForBook(book, false, "", "");
+  const xml = BookEntry.getOpdsEntryForBook(book, false, "", undefined);
   assertStringIncludes(xml, "<subject>dogs</subject>");
 });
 
@@ -198,36 +199,36 @@ Deno.test("opds - level element uses level: tag, falling back to computedLevel:"
   const book = makeTestBook();
   book.tags = ["level:1"];
   assertStringIncludes(
-    BookEntry.getOpdsEntryForBook(book, false, "", ""),
+    BookEntry.getOpdsEntryForBook(book, false, "", undefined),
     `<level>${getLevelText(1)}</level>`
   );
 
   book.tags = ["computedLevel:2"];
   assertStringIncludes(
-    BookEntry.getOpdsEntryForBook(book, false, "", ""),
+    BookEntry.getOpdsEntryForBook(book, false, "", undefined),
     `<level>${getLevelText(2)}</level>`
   );
 
   // level wins over computedLevel
   book.tags = ["level:3", "computedLevel:4"];
   assertStringIncludes(
-    BookEntry.getOpdsEntryForBook(book, false, "", ""),
+    BookEntry.getOpdsEntryForBook(book, false, "", undefined),
     `<level>${getLevelText(3)}</level>`
   );
 
   // if there's no level or computedLevel, don't include the entry
   book.tags = ["topic:Dogs"];
-  assert(!BookEntry.getOpdsEntryForBook(book, false, "", "").includes("<level>"));
+  assert(!BookEntry.getOpdsEntryForBook(book, false, "", undefined).includes("<level>"));
 });
 
 Deno.test("opds - hreflang attributes appear only when langTag is known", () => {
   const book = makeTestBook();
-  let xml = BookEntry.getOpdsEntryForBook(book, false, "", "");
+  let xml = BookEntry.getOpdsEntryForBook(book, false, "", undefined);
   assert(!xml.includes("hreflang"));
 
   book.show.pdf.langTag = "fr";
   book.show.epub.langTag = "fr";
-  xml = BookEntry.getOpdsEntryForBook(book, false, "", "");
+  xml = BookEntry.getOpdsEntryForBook(book, false, "", undefined);
   assertStringIncludes(xml, `hreflang="fr"`);
 });
 
@@ -1120,7 +1121,7 @@ Deno.test("opds - an ePUB entry names the ePUB's language, also in a feed with n
   const language = (lang: string, epubLangTag?: string) => {
     const book = makeTestBook();
     if (epubLangTag) book.show.epub.langTag = epubLangTag;
-    const xml = BookEntry.getOpdsEntryForBook(book, true, lang, "");
+    const xml = BookEntry.getOpdsEntryForBook(book, true, lang, undefined);
     return [...xml.matchAll(/<(?:dcterms:)?language>([^<]*)<\/(?:dcterms:)?language>/g)].map((m) => m[1]);
   };
   // the fixture's ePUB has no language tag, so its first langPointer (fil) stands in
@@ -1263,7 +1264,7 @@ Deno.test("opds - the fields the feed asks Parse for are all that an entry uses"
     const onlyAskedFor = withOnlyKeys(book, kBookFieldsForEntry.join(","));
     for (const [lang, epub] of [["fil", false], ["", false], ["", true]] as const) {
       const entryFor = (record: any) =>
-        withLogged("error", () => BookEntry.getOpdsEntryForBook(record, epub, lang, ""));
+        withLogged("error", () => BookEntry.getOpdsEntryForBook(record, epub, lang, undefined));
       // the same entry, and no error that the feed should leave the book out
       assertEquals(entryFor(onlyAskedFor), [entryFor(book)[0], []]);
     }
@@ -1293,24 +1294,185 @@ Deno.test("opds - the page size comes from OPDS_PAGE_SIZE, 500 when it is unset 
 
 import { workerOnly } from "../_shared/workerOnly.ts";
 import { handleOpdsRequest } from "../opds/handler.ts";
+import {
+  kEmbargoDaysHeader,
+  kNonceHeader,
+  placeholder,
+  placeholderSuffix,
+  type PlaceholderStart,
+} from "../opds/placeholders.ts";
 
-Deno.test("opds - answers with the feed when the worker secret is right", async () => {
-  const kWorkerSecret = "opds-test-worker-secret";
+const kTestWorkerSecret = "opds-test-worker-secret";
+const kAccountKey = "pat@example.com:AcctSecret1234";
+
+// Answers `query` as the function does for the routing worker while a fake
+// Parse serves the books; `headers` are added to the worker secret. Returns the
+// response's status, text and placeholder nonce (null when it sent none), and
+// the books queries Parse got.
+async function askHandler(
+  query: string,
+  headers: Record<string, string> = {}
+): Promise<{
+  status: number;
+  text: string;
+  nonce: string | null;
+  bookQueries: Record<string, any>[];
+}> {
   const previous = Deno.env.get("BLOOM_WORKER_SECRET");
-  Deno.env.set("BLOOM_WORKER_SECRET", kWorkerSecret);
+  Deno.env.set("BLOOM_WORKER_SECRET", kTestWorkerSecret);
+  let status = 0;
+  let text = "";
+  let nonce: string | null = null;
   try {
     const bookQueries = await withFakeParse(async () => {
       const response = await workerOnly(handleOpdsRequest)(
-        new Request("https://project.supabase.co/functions/v1/opds?lang=en", {
-          headers: { "x-bloom-worker-secret": kWorkerSecret },
+        new Request(`https://project.supabase.co/functions/v1/opds${query}`, {
+          headers: {
+            "x-bloom-worker-secret": kTestWorkerSecret,
+            "x-bloom-public-url": `https://api.bloomlibrary.org/v1/opds${query}`,
+            ...headers,
+          },
         })
       );
-      assertEquals(response.status, 200);
-      assertStringIncludes(await response.text(), "<entry>");
+      status = response.status;
+      text = await response.text();
+      nonce = response.headers.get(kNonceHeader);
     });
-    assert(bookQueries.length > 0);
+    return { status, text, nonce, bookQueries };
   } finally {
     if (previous === undefined) Deno.env.delete("BLOOM_WORKER_SECRET");
     else Deno.env.set("BLOOM_WORKER_SECRET", previous);
   }
+}
+
+// The header of a worker that has checked the account's key.
+const keyChecked = (embargoDays: string) => ({
+  [kEmbargoDaysHeader]: embargoDays,
+});
+
+// The embargo a books query applies: the newest createdAt it allows, in days before now.
+function embargoOf(query: Record<string, any>): number {
+  const where = JSON.parse(query.where);
+  const newest = Date.parse(where.createdAt.$lte.iso);
+  return Math.floor((Date.now() - newest) / (24 * 60 * 60 * 1000)) + 1;
+}
+
+Deno.test("opds - key checked by the worker: no key, username or ref of any account, and placeholders where they go", async () => {
+  const { status, text, nonce } = await askHandler(
+    `?lang=fr&page=2&key=${encodeURIComponent(kAccountKey)}&ref=partner-tag`,
+    keyChecked("default")
+  );
+  assert(nonce && /^[0-9a-f]{16}$/.test(nonce), `nonce ${nonce}`);
+  const account = (start: PlaceholderStart) => placeholder(start, "ACCOUNT", nonce);
+  // 200 without asking Parse about the key: the fake Parse has no apiAccount
+  // table, so a lookup would have failed the request.
+  assertEquals(status, 200);
+  for (const own of ["AcctSecret1234", "pat@example.com", "pat%40example.com", "partner-tag", "key=", "?ref=", ";ref=", "username"]) {
+    assert(!text.includes(own), `the page holds ${own}`);
+  }
+  assertStringIncludes(text, `<!-- Embargo days: ${Catalog.DefaultEmbargoDays} days -->`);
+  assertEquals(
+    linkHref(text, "self"),
+    `https://api.bloomlibrary.org/v1/opds?lang=fr&amp;page=2${account("&")}`
+  );
+  assertEquals(
+    linkHref(text, "first"),
+    `https://api.bloomlibrary.org/v1/opds?lang=fr${account("&")}`
+  );
+  assertEquals(
+    linkHref(text, "previous"),
+    `https://api.bloomlibrary.org/v1/opds?lang=fr${account("&")}`
+  );
+  // The up link too: through the worker, a link without the key is refused.
+  assertEquals(linkHref(text, "up"), `https://api.bloomlibrary.org/v1/opds${account("?")}`);
+  // A key belongs to one src's database, so the up link keeps a src that
+  // isn't the default; the worker would check the key against prod without it.
+  const dev = await askHandler(`?lang=fr&src=dev`, keyChecked("default"));
+  assertEquals(dev.status, 200);
+  assertEquals(
+    linkHref(dev.text, "up"),
+    `https://api.bloomlibrary.org/v1/opds?src=dev${placeholder("&", "ACCOUNT", dev.nonce!)}`
+  );
+  // Book links (on the first page, which holds every fake book): the Bloom
+  // Library page has no query string of its own.
+  const first = await askHandler(
+    `?lang=fr&key=${encodeURIComponent(kAccountKey)}&ref=partner-tag`,
+    keyChecked("default")
+  );
+  assert(!first.text.includes("partner-tag") && !first.text.includes("AcctSecret1234"));
+  const bookPage = /href="(https:\/\/bloomlibrary\.org\/book\/[^"]*)"/.exec(first.text);
+  assert(bookPage, "no Bloom Library page link");
+  assert(bookPage[1].endsWith(placeholder("?", "REF", first.nonce!)), bookPage[1]);
+  // Each page has a nonce of its own.
+  assert(first.nonce !== nonce);
+});
+
+Deno.test("opds - key checked by the worker: the books follow the embargo the worker sent", async () => {
+  const { text, bookQueries } = await askHandler("?lang=fr", keyChecked("0"));
+  assertStringIncludes(text, "<!-- Embargo days: 0 days -->");
+  assertEquals(embargoOf(bookQueries[0]), 0);
+  const byDefault = await askHandler("?lang=fr", keyChecked("default"));
+  assertEquals(embargoOf(byDefault.bookQueries[0]), Catalog.DefaultEmbargoDays);
+});
+
+Deno.test("opds - key checked by the worker: a page of several Parse queries has the placeholder in every book's links", async () => {
+  const nonce = "0123456789abcdef";
+  const book = placeholderSuffix("REF", nonce);
+  const books = makeBooks(kBooksPerQuery + 3);
+  let xml = "";
+  const queries = await withFakeParse(async () => {
+    xml = await getPage({ lang: "en", accountLinks: { book } }, 100000);
+  }, { books });
+  assertEquals(queries.length, 2);
+  const bookPages = xml.match(/href="https:\/\/bloomlibrary\.org\/book\/[^"]*"/g) ?? [];
+  assertEquals(bookPages.length, books.length);
+  for (const href of bookPages) {
+    assert(href.endsWith(`${placeholder("?", "REF", nonce)}"`), href);
+  }
+});
+
+Deno.test("opds - without the embargo header, every link but \"up\" carries the request's own ref", async () => {
+  const { status, text, nonce } = await askHandler("?lang=fr&src=dev&minimalnavlinks=0&ref=partner%20tag");
+  assertEquals(status, 200);
+  assertEquals(nonce, null);
+  assertEquals(
+    linkHref(text, "self"),
+    "https://api.bloomlibrary.org/v1/opds?lang=fr&amp;src=dev&amp;ref=partner%20tag"
+  );
+  assertEquals(linkHref(text, "up"), "https://api.bloomlibrary.org/v1/opds");
+  // Book links: the image has a query string of its own, the others have none.
+  const bookLinks = [...text.matchAll(/href="([^"]*\/(?:fs|book|player)\/[^"]*)"/g)].map((m) => m[1]);
+  assert(bookLinks.some((href) => href.includes("?version=")), "no image link");
+  for (const href of bookLinks) {
+    const start = href.includes("?version=") ? "&amp;" : "?";
+    assert(href.endsWith(`${start}ref=partner%20tag`), href);
+  }
+});
+
+Deno.test("opds - a ref that is a URL fails a page with books, and no other page", async () => {
+  const withBooks = await askHandler("?lang=en&ref=http://x");
+  assertEquals(withBooks.status, 500);
+  assertEquals(withBooks.text, "Error: Referrer tag, http://x looks like a rel or href.");
+  assertEquals((await askHandler("?organizeby=language&ref=http://x")).status, 200);
+});
+
+Deno.test("opds - answers with the feed when the worker secret is right", async () => {
+  // Without the embargo header: no key, so the anonymous page.
+  const { status, text, nonce, bookQueries } = await askHandler("?lang=en");
+  assertEquals(status, 200);
+  assertStringIncludes(text, "<entry>");
+  assertStringIncludes(text, "We are discontinuing anonymous API access soon");
+  assert(!text.includes("ACCOUNT:"), "a placeholder in an anonymous page");
+  assertEquals(nonce, null);
+  assert(bookQueries.length > 0);
+  assertEquals(embargoOf(bookQueries[0]), Catalog.DefaultEmbargoDays);
+});
+
+Deno.test("opds - without the embargo header, the function checks the key itself", async () => {
+  // The fake Parse has no apiAccount table, so the lookup fails: 503.
+  const { status, text } = await askHandler(
+    `?lang=fr&key=${encodeURIComponent(kAccountKey)}`
+  );
+  assertEquals(status, 503);
+  assertStringIncludes(text, "internal problem validating your api key");
 });
