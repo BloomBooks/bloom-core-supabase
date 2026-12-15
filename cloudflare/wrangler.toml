@@ -37,6 +37,9 @@ SUPABASE_FUNCTIONS = [
 # (the Azure Functions app), exactly as today.
 # PIXABAY_KEY (the gateway's Pixabay key) is also an encrypted worker secret:
 # `npx wrangler secret put PIXABAY_KEY`, plus `--env staging` for staging.
+# Whether the gateway requires a Bloom Library login: only "true" turns the
+# check on. See README.md, "The login step".
+GATEWAY_REQUIRE_LOGIN = "true"
 
 # The gateway's cache of provider responses (see gateway/index.js).
 [[kv_namespaces]]
@@ -76,6 +79,9 @@ SUPABASE_FUNCTIONS = [
 # The Azure Functions app (the DNS target of api.bloomlibrary.org). Needed on
 # staging so non-fs paths on staging-api.bloomlibrary.org reach Azure.
 ORIGIN_HOST = "bloom-functions.azurewebsites.net"
+# As in production. Check it here with curl: Bloom itself always calls the
+# production gateway.
+GATEWAY_REQUIRE_LOGIN = "true"
 
 # Not inherited from the top level: staging has its own namespace.
 [[env.staging.kv_namespaces]]
