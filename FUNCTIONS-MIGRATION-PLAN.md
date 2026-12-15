@@ -382,10 +382,7 @@ same daily 22:30 UTC schedule — but the port changed several things:
   paged feeds add up to Azure's entries with none missing or repeated. Supabase serves a
   function's GET responses as `text/plain` (see "HTML on `*.supabase.co`"), so the worker
   re-serves `opds`'s feeds as `application/xml; charset=utf-8`, as Azure did (`asOpdsFeed`).
-- Only the worker may call the function: like `fs`, it answers 401 to a request without the
-  worker's `BLOOM_WORKER_SECRET` header, before any Parse call, so nobody can skip Cloudflare's
-  firewall rules by calling the function's `supabase.co` address. See
-  [`cloudflare/README.md`](cloudflare/README.md#the-worker-secret-only-the-worker-may-use-fs-and-opds).
+- Only the worker may call the function (see "Only the worker may call a function" in §4).
 - Cutover steps for `opds`, in order: set `OPDS_PAGE_SIZE=100000` on the production Supabase
   project; request a production feed once directly from the function (the worker does not route
   `opds` there yet), sending the production worker secret in an `X-Bloom-Worker-Secret` header,
@@ -523,6 +520,15 @@ api-spec, host/deploy config, READMEs — has been ported here or superseded):
   projects go in the same place:
   - `OPDS_PAGE_SIZE` (not a secret): production `100000`; staging unset (500, so paging can be
     tested there). See Phase 4.
+- **Only the worker may call a function:** every function in `supabase/functions` answers only
+  requests carrying the worker's `BLOOM_WORKER_SECRET` (401 otherwise), so nobody can skip
+  Cloudflare's firewall rules by calling its `supabase.co` address. A new function does this by
+  wrapping its handler in `index.ts`: `Deno.serve(workerOnly(handleMyRequest))`, from
+  `_shared/workerOnly.ts`. Every function in a worker's `SUPABASE_FUNCTIONS` must do it. A function
+  that something else has to call directly goes in the opt-out list in that file, with the reason,
+  and needs its own protection; `contentfulToCrowdin` is the only one (a scheduled workflow calls
+  it, with `x-bloom-cron-secret`). `tests/workerOnly-test.ts` fails for a function that does
+  neither.
 - **JWT:** each new public function needs `verify_jwt = false` in `supabase/config.toml`
   (or an explicit auth design if we ever want Supabase-native auth).
 - **Testing:** keep the ported Jest tests as Deno tests (pattern established in
