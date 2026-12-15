@@ -564,11 +564,11 @@ Deno.test({
       return hosts;
     };
 
-    // Production's list keeps subscriptionInfo and opds on Azure.
-    assertEquals(await destinations(["fs", "social"]), [
+    // Production's list keeps subscriptionInfo on Azure.
+    assertEquals(await destinations(["fs", "social", "opds"]), [
       kSupabaseHost,
       "azure.example.net",
-      "azure.example.net",
+      kSupabaseHost,
     ]);
     // Staging's list sends all three to Supabase.
     assertEquals(
