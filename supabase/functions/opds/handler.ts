@@ -1,10 +1,5 @@
 import BloomParseServer, { ApiAccount } from "../_shared/BloomParseServer.ts";
-import {
-  DefaultEnvironment,
-  getCorsHeaders,
-  getPublicUrl,
-  isFromWorker,
-} from "../_shared/utils.ts";
+import { DefaultEnvironment, getPublicUrl } from "../_shared/utils.ts";
 import { getApiAccount } from "./apiAccount.ts";
 import Catalog from "./catalog.ts";
 import { readCatalogParams } from "./params.ts";
@@ -12,25 +7,6 @@ import { readCatalogParams } from "./params.ts";
 // Answers one OPDS request. Exported separately from index.ts (which just
 // wires this to Deno.serve) so tests can exercise it with plain Request objects.
 export async function handleOpdsRequest(req: Request): Promise<Response> {
-  // Only the routing worker may use opds, so that nobody can skip Cloudflare's
-  // firewall rules by calling the function's supabase.co address. As in fs, if
-  // the secret isn't configured, nobody gets in, and OPTIONS is answered
-  // without it: a preflight reveals nothing.
-  const corsHeaders = {
-    ...getCorsHeaders(req),
-    "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-  };
-  if (req.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: corsHeaders });
-  }
-  if (!(await isFromWorker(req))) {
-    return new Response("Unauthorized", {
-      status: 401,
-      statusText: "Unauthorized",
-      headers: corsHeaders,
-    });
-  }
-
   // Use the public URL (forwarded by the Cloudflare routing worker in the
   // custom x-bloom-public-url header; see getPublicUrl) so generated links
   // don't leak the Supabase URL.

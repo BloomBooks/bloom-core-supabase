@@ -4,7 +4,8 @@ import { getCorsHeaders, isFromWorker } from "./utils.ts";
 // skip Cloudflare's firewall rules by calling a function's supabase.co address.
 // A function gets that by wrapping its handler in index.ts:
 //   Deno.serve(workerOnly(handleMyRequest));
-// (fs and opds make the same isFromWorker check inside their handlers.)
+// (fs makes the same isFromWorker check inside its handler, since all its answers
+// carry its own CORS headers.)
 //
 // These are the functions that do not, each with the reason.
 // tests/workerOnly-test.ts fails for a function that neither makes the check

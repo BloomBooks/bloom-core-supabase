@@ -1196,92 +1196,29 @@ Deno.test("opds - the page size comes from OPDS_PAGE_SIZE, 500 when it is unset 
   assertEquals(kDefaultOpdsPageSize, 500);
 });
 
-// --- the worker secret (handler.ts): only the routing worker may use opds ---
+// --- the whole function, as index.ts serves it (workerOnly-test.ts checks that
+// it refuses a missing or wrong secret) ---
 
+import { workerOnly } from "../_shared/workerOnly.ts";
 import { handleOpdsRequest } from "../opds/handler.ts";
 
-const kWorkerSecret = "opds-test-worker-secret";
-
-// Sends a request to the handler, with a fake Parse server, while
-// BLOOM_WORKER_SECRET is `configured` (undefined: unset). Returns the response
-// with its text, and how many requests reached Parse.
-async function askHandler(
-  configured: string | undefined,
-  headers: Record<string, string>,
-  method = "GET"
-): Promise<{ response: Response; text: string; parseCalls: number }> {
-  const setSecret = (value: string | undefined) =>
-    value === undefined
-      ? Deno.env.delete("BLOOM_WORKER_SECRET")
-      : Deno.env.set("BLOOM_WORKER_SECRET", value);
+Deno.test("opds - answers with the feed when the worker secret is right", async () => {
+  const kWorkerSecret = "opds-test-worker-secret";
   const previous = Deno.env.get("BLOOM_WORKER_SECRET");
-  const realFetch = globalThis.fetch;
-  let parseCalls = 0;
-  let response!: Response;
-  let text = "";
-  setSecret(configured);
+  Deno.env.set("BLOOM_WORKER_SECRET", kWorkerSecret);
   try {
-    await withFakeParse(async () => {
-      const fakeFetch = globalThis.fetch;
-      globalThis.fetch = ((input, init) => {
-        parseCalls++;
-        return fakeFetch(input, init);
-      }) as typeof fetch;
-      response = await handleOpdsRequest(
+    const bookQueries = await withFakeParse(async () => {
+      const response = await workerOnly(handleOpdsRequest)(
         new Request("https://project.supabase.co/functions/v1/opds?lang=en", {
-          method,
-          headers,
+          headers: { "x-bloom-worker-secret": kWorkerSecret },
         })
       );
-      text = await response.text();
+      assertEquals(response.status, 200);
+      assertStringIncludes(await response.text(), "<entry>");
     });
+    assert(bookQueries.length > 0);
   } finally {
-    globalThis.fetch = realFetch;
-    setSecret(previous);
+    if (previous === undefined) Deno.env.delete("BLOOM_WORKER_SECRET");
+    else Deno.env.set("BLOOM_WORKER_SECRET", previous);
   }
-  return { response, text, parseCalls };
-}
-
-Deno.test("opds - handler: 401 and no Parse call without the right worker secret", async () => {
-  const wrongSecrets = [undefined, "", "wrong", kWorkerSecret + "x"];
-  for (const secret of wrongSecrets) {
-    const { response, text, parseCalls } = await askHandler(kWorkerSecret, {
-      origin: "https://bloomlibrary.org",
-      ...(secret === undefined ? {} : { "x-bloom-worker-secret": secret }),
-    });
-    assertEquals(response.status, 401, `secret ${secret}`);
-    assertEquals(text, "Unauthorized");
-    assertEquals(parseCalls, 0, `secret ${secret}`);
-    assertEquals(
-      response.headers.get("access-control-allow-origin"),
-      "https://bloomlibrary.org"
-    );
-  }
-});
-
-Deno.test("opds - handler: refuses everyone when the worker secret isn't configured", async () => {
-  const { response, parseCalls } = await askHandler(undefined, {
-    "x-bloom-worker-secret": kWorkerSecret,
-  });
-  assertEquals(response.status, 401);
-  assertEquals(parseCalls, 0);
-});
-
-Deno.test("opds - handler: answers with the feed when the worker secret is right", async () => {
-  const { response, text, parseCalls } = await askHandler(kWorkerSecret, {
-    "x-bloom-worker-secret": kWorkerSecret,
-  });
-  assertEquals(response.status, 200);
-  assertStringIncludes(text, "<entry>");
-  assert(parseCalls > 0);
-});
-
-Deno.test("opds - handler: answers OPTIONS without the worker secret or a Parse call", async () => {
-  const { response, parseCalls } = await askHandler(
-    kWorkerSecret,
-    { origin: "https://bloomlibrary.org" },
-    "OPTIONS"
-  );
-  assertEquals(response.status, 204);
-  assertEquals(parseCalls, 0);
 });

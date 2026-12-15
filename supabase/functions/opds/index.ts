@@ -1,3 +1,4 @@
+import { workerOnly } from "../_shared/workerOnly.ts";
 import { handleOpdsRequest } from "./handler.ts";
 
 // Generates an OPDS 1.2 catalog (XML) of Bloom Library books.
@@ -6,4 +7,4 @@ import { handleOpdsRequest } from "./handler.ts";
 // See https://www.dublincore.org/specifications/dublin-core/dcmi-terms/ for the Dublin Core
 //     (dcterms) tags
 // Example use: https://api.bloomlibrary.org/v1/opds?key=you@example.com:yourAccountId&lang=fr
-Deno.serve(handleOpdsRequest);
+Deno.serve(workerOnly(handleOpdsRequest));
