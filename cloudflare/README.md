@@ -60,7 +60,7 @@ the error format `{ code, retryAfterSeconds? }` and the log line) is described i
 Cloudflare dashboard, which runs before the worker; nothing in code.
 
 **The login step** ([`gateway/login.js`](gateway/login.js)). When the var `GATEWAY_REQUIRE_LOGIN`
-is `"true"` (on in staging, off in production), every gateway request needs a Bloom Library login
+is `"true"` (as it is in staging and production), every gateway request needs a Bloom Library login
 that is not blocked, so that each use of our keys is tied to an account we can limit or block.
 
 - Bloom sends the login's Parse session token in `X-Bloom-Session-Token`, and `X-Bloom-Parse-Env:
@@ -74,8 +74,9 @@ that is not blocked, so that each use of our keys is tied to an account we can l
   because Parse is down. These codes and both headers join the contract.
 - The token is never logged. Each log line names the Parse user (`user`) and the login's KV key
   (`login`), which is not a credential.
-- Turning it on in production waits for a 6.5 beta that sends the login and for Workers Paid:
-  each new login is a KV write, and the Free plan allows 1,000 a day for the whole account.
+- Each new login is a KV write, and the Workers Free plan allows 1,000 a day for the whole account,
+  shared with the search cache. Over that, nobody is refused: logins and new searches just aren't
+  remembered until the next day, so Parse and Pixabay are asked more often.
 
 **Blocking a user.** The blocked list is read only when the worker asks Parse, so a block reaches a
 user whose login is cached within the hour. To block someone (production shown; add
