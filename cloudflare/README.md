@@ -325,8 +325,7 @@ Both workers are live:
 | `bloom-api-router` | `api.bloomlibrary.org/v1/*`, `social.bloomlibrary.org/v1/social*` | `sekpsuviwfhzzznzrdgx.supabase.co` (production project) | (not set — falls through to the zone's origin) |
 
 Each worker routes the functions in its own `SUPABASE_FUNCTIONS` variable in `wrangler.toml` to
-Supabase: production **`fs`, `social` and `opds`** (`opds` from the first deploy after
-it joined the list), staging every function migrated so far. All other
+Supabase: production **`fs` and `social`**, staging every function migrated so far. All other
 `/v1/*` traffic still goes to the Azure Functions app. Each function we migrate is a one-line addition — see
 [Ongoing changes](#ongoing-changes-adding-a-function) below.
 

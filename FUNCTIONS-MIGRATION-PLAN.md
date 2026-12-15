@@ -6,8 +6,8 @@ Node/TypeScript) to this repo (Supabase Edge Functions, Deno/TypeScript).
 
 Status as of December 2026: **`fs` and `social` are migrated** and serve production traffic
 through the proxying Cloudflare Worker (Phase 0.5, deployed 2026-07-10; `social` moved
-2026-12-02). `opds` is on production's list too, and moves when the production worker is deployed
-with that list (see Phase 4). Everything else still runs on Azure. Since October 2026 the `fs` function only redirects to S3 and the
+2026-12-02). `opds` is on staging only: its switch to production on 2026-12-15 was rolled back
+the same day, because the function could not build the largest feeds (see Phase 4). Everything else still runs on Azure. Since October 2026 the `fs` function only redirects to S3 and the
 worker carries the file bytes, to stay within the Supabase egress quota (see Phase 0).
 
 ---
@@ -353,7 +353,7 @@ same daily 22:30 UTC schedule — but the port changed several things:
   midnight UTC 7 days out, and an HMAC with a secret only the worker holds). On each download
   the worker will check the token, count the download against that account, and let a valid
   token past bot rule A. Thumbnail links stay unsigned.
-- Status: **implemented, on the list of both workers** (`supabase/functions/opds/`, BL-17460). XML generation
+- Status: **implemented, routed on staging only** (`supabase/functions/opds/`, BL-17460). XML generation
   and api-account gating are ported verbatim (the `entities` npm dependency
   replaced by the shared `escapeMarkup`, which leaves non-ASCII characters as UTF-8). Unlike
   Azure, an unknown `src=` gets a 400 instead of silently meaning production, and four Azure
@@ -382,16 +382,21 @@ same daily 22:30 UTC schedule — but the port changed several things:
   function's GET responses as `text/plain` (see "HTML on `*.supabase.co`"), so the worker
   re-serves `opds`'s feeds as `application/xml; charset=utf-8`, as Azure did (`asOpdsFeed`).
 - Only the worker may call the function (see "Only the worker may call a function" in §4).
-- Cutover steps for `opds`, in order: set `OPDS_PAGE_SIZE=100000` on the production Supabase
-  project; request a production feed once directly from the function (before the worker routes
+- Production was switched to the function on 2026-12-15 and rolled back to Azure the same day: the
+  full English feed (`lang=en`) failed after 7.5 s with HTTP 546 `WORKER_RESOURCE_LIMIT`, while
+  small feeds worked. So `opds` stays off production's `SUPABASE_FUNCTIONS`, where any deploy of the
+  production worker would switch it again, until the function can build a feed of that size.
+- Cutover steps for `opds`, once that is fixed, in order: set `OPDS_PAGE_SIZE=100000` on the production Supabase
+  project; request the production feed of every English book (`lang=en`, the largest) directly from
+  the function (before the worker routes
   `opds` there), sending the production worker secret in an `X-Bloom-Worker-Secret` header,
   since the function answers 401 without it; then check its logs (Supabase
   dashboard → Edge Functions → `opds` → Logs) for `opds: page size 100000`. A log line reading
   500 means the variable is missing or bad, and production would split feeds: stop and fix it
-  before going on. Then deploy the production worker, whose `SUPABASE_FUNCTIONS` lists `opds`:
-  that deploy is the switch.
+  before going on. Then add `opds` to production's `SUPABASE_FUNCTIONS` and deploy the production
+  worker: that deploy is the switch.
 - Rollback for `opds`: take it off production's `SUPABASE_FUNCTIONS` and redeploy the worker, or go
-  back to worker version `c140f596-ab5c-4006-8865-3f5571c94b7c`, the one live before the switch.
+  back to the worker version that was live just before the switch (note its id before deploying).
   Once a later change to the worker has been deployed, use the first way, because going back to
   that version would undo the later change too.
 
@@ -638,7 +643,7 @@ replaced the 302 Redirect Rules (Phase 0.5).
 
 | Hostname / path | Mechanism | Destination | Notes |
 | --- | --- | --- | --- |
-| `api.bloomlibrary.org/v1/*` | Worker `bloom-api-router` — server-side **proxy** | the functions in production's `SUPABASE_FUNCTIONS` (`fs`, `social`, `opds`) → `sekpsuviwfhzzznzrdgx.supabase.co` (prod Supabase); everything else falls through to the zone origin (Azure) | each worker's list is in [`cloudflare/wrangler.toml`](cloudflare/wrangler.toml); path rewritten `/v1/<fn>` → `/functions/v1/<fn>` in [`cloudflare/worker.js`](cloudflare/worker.js); for `fs` the worker follows the function's 302 and streams the file from S3 itself |
+| `api.bloomlibrary.org/v1/*` | Worker `bloom-api-router` — server-side **proxy** | the functions in production's `SUPABASE_FUNCTIONS` (`fs`, `social`) → `sekpsuviwfhzzznzrdgx.supabase.co` (prod Supabase); everything else falls through to the zone origin (Azure) | each worker's list is in [`cloudflare/wrangler.toml`](cloudflare/wrangler.toml); path rewritten `/v1/<fn>` → `/functions/v1/<fn>` in [`cloudflare/worker.js`](cloudflare/worker.js); for `fs` the worker follows the function's 302 and streams the file from S3 itself |
 | `staging-api.bloomlibrary.org/v1/*` | Worker `bloom-api-router-staging` — **proxy** | the functions in staging's `SUPABASE_FUNCTIONS` (`fs`, `social`, `subscriptionInfo`, `opds`) → `mwatyhkxsprxgnkcbalq.supabase.co` (staging Supabase); everything else → Azure via `ORIGIN_HOST` | same script as production |
 | `/v1/gateway/*` on both hosts above | answered by the Worker itself | the provider each service module names (Pixabay so far), with a key the worker holds | never reaches Supabase or Azure; see "The gateway" in `cloudflare/README.md` |
 | *(disabled)* Redirect Rules `supabase edge functions` / `... - staging` | **302** on `/v1/fs/*` | prod / staging Supabase | disabled 2026-07-10; kept in the dashboard for instant rollback |
