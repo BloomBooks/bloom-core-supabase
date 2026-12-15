@@ -34,7 +34,8 @@
  * README.md). Files whose version fs reports are cached here (see handleFs).
  *
  * social is special too: its page is re-served as HTML (see asSocialPage).
- * So is opds: its feeds are re-served as XML (see asOpdsFeed).
+ * So is opds: its feeds are re-served as XML (see asOpdsFeed). Like fs, opds
+ * only answers requests carrying the BLOOM_WORKER_SECRET.
  *
  * /v1/gateway/{service} is not proxied anywhere: the worker itself calls a
  * service we hold a key for (Pixabay so far), caching results in KV. See
@@ -202,8 +203,9 @@ function textResponse(body, status, cors) {
 //   used rather than X-Forwarded-Host because Supabase's edge strips
 //   proxy-managed forwarding headers before the function sees them.
 // - X-Bloom-Worker-Secret: proves the request came through this worker. fs
-//   refuses requests without it, so calling the Supabase URL directly can't
-//   reveal S3 addresses (which can contain uploader emails). It comes from the
+//   and opds refuse requests without it, so calling the Supabase URL directly
+//   can't reveal S3 addresses (fs; they can contain uploader emails) or skip
+//   Cloudflare's firewall rules (opds). It comes from the
 //   BLOOM_WORKER_SECRET worker secret; any value the client sent is replaced,
 //   or removed if the secret isn't configured. Never forwarded to S3.
 function supabaseHeaders(publicUrl, env) {

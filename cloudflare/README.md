@@ -190,24 +190,26 @@ curl -sD - -o /dev/null "https://staging-api.bloomlibrary.org/v1/fs/harvest/Vueb
 curl -sD - -o /dev/null "https://staging-api.bloomlibrary.org/v1/fs/harvest/VuebFgcL0R@$V/bloomdigital/index.htm"
 ```
 
-### The worker secret: only the worker may use fs
+### The worker secret: only the worker may use fs and opds
 
 The function's 302 reveals the S3 address, and older books' S3 paths contain the uploader's
 email. The worker never passes that 302 on, but the function's own Supabase URL is public and
-needs no login. So fs answers only requests carrying a shared secret:
+needs no login. Calling that URL would also skip Cloudflare's firewall rules, which matters for
+opds, whose feeds are large and mostly fetched by crawlers. So fs and opds answer only requests
+carrying a shared secret:
 
 - The worker adds an `X-Bloom-Worker-Secret` header, from its **`BLOOM_WORKER_SECRET` secret**,
   to every request it proxies to Supabase. It replaces any value a client sent, and removes it if
   the secret isn't configured. It never sends it to S3.
-- `fs` compares it in constant time against its own `BLOOM_WORKER_SECRET` Supabase secret and
-  answers **401** to anything else, including when the secret isn't configured. OPTIONS
-  preflights don't need it.
+- `fs` and `opds` compare it in constant time against their project's `BLOOM_WORKER_SECRET`
+  Supabase secret (`isFromWorker` in `_shared/utils.ts`) and answer **401** to anything else,
+  including when the secret isn't configured. OPTIONS preflights don't need it.
 
 Use one strong random value (`openssl rand -base64 32`) for **both staging and production**, and
 store it as an encrypted secret on all four (both workers, both Supabase projects), never as a
 plaintext variable or in `wrangler.toml`. Share it out-of-band. To rotate it, set the new value
-on each worker and its Supabase project one right after the other; fs refuses requests in
-between.
+on each worker and its Supabase project one right after the other; fs and opds refuse requests
+in between.
 
 ### Deploy order: secrets and worker first, then the function
 

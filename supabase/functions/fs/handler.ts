@@ -1,6 +1,6 @@
 import BookData, { Content, ContentUrlParams } from "./BookData.ts";
 import { kBuckets } from "../_shared/buckets.ts";
-import { getCorsHeaders, secretsMatch } from "../_shared/utils.ts";
+import { getCorsHeaders, isFromWorker } from "../_shared/utils.ts";
 
 // Resolves a request for a file in a book to its S3 URL without the caller
 // knowing [it is on s3, who the uploader is, etc], and answers with a 302 to
@@ -39,12 +39,7 @@ export async function handleFsRequest(req: Request): Promise<Response> {
   // clients. It proves itself with the BLOOM_WORKER_SECRET it shares with us
   // (see cloudflare/worker.js). If the secret isn't configured, nobody gets in.
   // OPTIONS is answered above without it: a preflight reveals nothing.
-  if (
-    !(await secretsMatch(
-      req.headers.get("x-bloom-worker-secret"),
-      Deno.env.get("BLOOM_WORKER_SECRET")
-    ))
-  ) {
+  if (!(await isFromWorker(req))) {
     return respond("Unauthorized", {
       status: 401,
       statusText: "Unauthorized",

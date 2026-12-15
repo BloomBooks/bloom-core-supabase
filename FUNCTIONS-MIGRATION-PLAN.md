@@ -382,8 +382,14 @@ same daily 22:30 UTC schedule — but the port changed several things:
   paged feeds add up to Azure's entries with none missing or repeated. Supabase serves a
   function's GET responses as `text/plain` (see "HTML on `*.supabase.co`"), so the worker
   re-serves `opds`'s feeds as `application/xml; charset=utf-8`, as Azure did (`asOpdsFeed`).
+- Only the worker may call the function: like `fs`, it answers 401 to a request without the
+  worker's `BLOOM_WORKER_SECRET` header, before any Parse call, so nobody can skip Cloudflare's
+  firewall rules by calling the function's `supabase.co` address. See
+  [`cloudflare/README.md`](cloudflare/README.md#the-worker-secret-only-the-worker-may-use-fs-and-opds).
 - Cutover steps for `opds`, in order: set `OPDS_PAGE_SIZE=100000` on the production Supabase
-  project; request a production feed once through the function, then check its logs (Supabase
+  project; request a production feed once directly from the function (the worker does not route
+  `opds` there yet), sending the production worker secret in an `X-Bloom-Worker-Secret` header,
+  since the function answers 401 without it; then check its logs (Supabase
   dashboard → Edge Functions → `opds` → Logs) for `opds: page size 100000`. A log line reading
   500 means the variable is missing or bad, and production would split feeds: stop and fix it
   before adding `opds` to production's `SUPABASE_FUNCTIONS`.
