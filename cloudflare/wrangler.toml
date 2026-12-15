@@ -27,6 +27,7 @@ SUPABASE_FUNCTIONS_HOST = "sekpsuviwfhzzznzrdgx.supabase.co"
 SUPABASE_FUNCTIONS = [
   "fs",
   "social",
+  "opds",
 ]
 # BLOOM_WORKER_SECRET is deliberately NOT here: it is an encrypted worker
 # secret (`npx wrangler secret put BLOOM_WORKER_SECRET`, plus `--env staging`

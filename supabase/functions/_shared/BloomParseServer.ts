@@ -425,14 +425,17 @@ export default class BloomParseServer {
   // neither repeat nor skip a book. The paging is done by Parse so that no
   // request loads a whole language. `conditions` are more query conditions,
   // all of which the books must meet (e.g. the feed's own, from
-  // BookEntry.getCatalogConditions).
+  // BookEntry.getCatalogConditions). `fields` are the only fields the books
+  // come back with, apart from the few that Parse always sends (objectId,
+  // createdAt, updatedAt and ACL); undefined means all of them.
   public async getBooksForCatalog(
     desiredLang: string | undefined,
     tag: string | undefined,
     embargoDays: number,
     skip: number,
     limit: number,
-    conditions: Record<string, unknown>[]
+    conditions: Record<string, unknown>[],
+    fields?: string[]
   ): Promise<any[]> {
     // One day less than the embargo, to make sure we get all books from the
     // last day (since we're using less than or equal to the truncated date).
@@ -459,7 +462,7 @@ export default class BloomParseServer {
     const { books } = await this.getBooks(
       JSON.stringify(where),
       ["langPointers"],
-      { limit, skip, order: "title,objectId" }
+      { limit, skip, order: "title,objectId", keys: fields?.join(",") }
     );
     return books;
   }
