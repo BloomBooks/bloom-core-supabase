@@ -7,6 +7,9 @@ import {
   getEnvironment,
   getNumberFromQuery,
   getBooleanFromQueryAsOneOrZero,
+  parseBooleanQueryParam,
+  parseEnvironment,
+  escapeMarkup,
   isAllowedCorsOrigin,
   secretsMatch,
 } from "../_shared/utils.ts";
@@ -155,6 +158,20 @@ Deno.test({
   },
 });
 
+Deno.test({
+  name: "utils - parseBooleanQueryParam treats false/0/no/empty as false",
+  fn: () => {
+    for (const falsey of ["false", "FALSE", "0", "no", "", "  false  "]) {
+      assertEquals(parseBooleanQueryParam(falsey), false, `for ${falsey}`);
+    }
+    for (const truthy of ["true", "1", "yes", "anything"]) {
+      assertEquals(parseBooleanQueryParam(truthy), true, `for ${truthy}`);
+    }
+    assertEquals(parseBooleanQueryParam(undefined), undefined);
+    assertEquals(parseBooleanQueryParam(null), undefined);
+  },
+});
+
 // Test isAllowedCorsOrigin
 Deno.test({
   name: "utils - isAllowedCorsOrigin allows bloomlibrary.org and subdomains over https",
@@ -216,5 +233,27 @@ Deno.test({
     assertEquals(await secretsMatch("s3cret", undefined), false);
     assertEquals(await secretsMatch("", ""), false);
     assertEquals(await secretsMatch(null, undefined), false);
+  },
+});
+
+Deno.test({
+  name: "utils - parseEnvironment accepts only the known environments",
+  fn: () => {
+    assertEquals(parseEnvironment("prod"), Environment.PRODUCTION);
+    assertEquals(parseEnvironment("dev"), Environment.DEVELOPMENT);
+    assertEquals(parseEnvironment("unit-test"), Environment.UNITTEST);
+    for (const other of ["", "PROD", "staging", null, undefined]) {
+      assertEquals(parseEnvironment(other), undefined, `for ${other}`);
+    }
+  },
+});
+
+Deno.test({
+  name: "utils - escapeMarkup escapes the five markup characters and nothing else",
+  fn: () => {
+    assertEquals(
+      escapeMarkup(`Tom & Jerry's <"best"> café`),
+      "Tom &amp; Jerry&apos;s &lt;&quot;best&quot;&gt; café"
+    );
   },
 });

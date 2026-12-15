@@ -15,8 +15,9 @@ export interface SubscriptionResult {
 // Code, Replacement Code, Tier, Branding Label, Show Message
 const RANGE = "SUBSCRIPTION_API_DATA";
 
-// No CORS headers or OPTIONS preflight handling here, unlike the browser-facing
-// sibling functions: the documented consumer of /v1/subscriptionInfo is Bloom
+// Answers carry no CORS headers (workerOnly, which wraps this in index.ts, only
+// handles preflights and refusals), unlike those of the browser-facing sibling
+// functions: the documented consumer of /v1/subscriptionInfo is Bloom
 // Desktop (a native client, not a browser), so CORS is not needed. Add the
 // shared getCorsHeaders/isAllowedCorsOrigin handling only if a browser consumer
 // (e.g. blorg) is ever confirmed. (Reviewed 2026-07; decided to leave as is.)

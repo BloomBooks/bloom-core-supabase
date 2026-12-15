@@ -28,12 +28,15 @@
  * the file on S3; this worker follows that redirect itself and streams the file
  * to the client (see handleFs). Edge Function response bytes count as Supabase
  * egress, which proxying files through the function exhausted; Cloudflare
- * carries them without egress fees. fs only answers requests carrying the
- * BLOOM_WORKER_SECRET this worker adds (see supabaseHeaders). The function
+ * carries them without egress fees. The function
  * and this worker must therefore be deployed together (worker first; see
  * README.md). Files whose version fs reports are cached here (see handleFs).
  *
  * social is special too: its page is re-served as HTML (see asSocialPage).
+ * So is opds: its feeds are re-served as XML (see asOpdsFeed).
+ *
+ * Every function we proxy to answers only requests carrying the
+ * BLOOM_WORKER_SECRET that this worker adds (see supabaseHeaders).
  *
  * /v1/gateway/{service} is not proxied anywhere: the worker itself calls a
  * service we hold a key for (Pixabay so far), caching results in KV. See
@@ -99,9 +102,27 @@ function asSocialPage(response) {
   return new Response(response.body, { status: response.status, headers });
 }
 
+// Supabase serves opds's feeds as text/plain too (on GET), which OPDS readers
+// may not take for a feed. Its successful responses go out as the XML they
+// are, with the type Azure gave them and without the sandboxing policy, which
+// is meant for pages. Its errors are plain text.
+function asOpdsFeed(response) {
+  if (response.status !== 200) return response;
+  const headers = new Headers(response.headers);
+  headers.set("content-type", "application/xml; charset=utf-8");
+  headers.delete("content-security-policy");
+  return new Response(response.body, { status: response.status, headers });
+}
+
+// Restores the content type of the functions whose Supabase answers need it.
+const kResponseFixers = new Map([
+  ["social", asSocialPage],
+  ["opds", asOpdsFeed],
+]);
+
 // The only place fs may send us: path-style URLs into the four S3 buckets the
-// fs function maps its bucket names to (see BookData.ts kBuckets and
-// BloomParseServer.getS3LinkBase). Anything else is refused, so a bad
+// fs function maps its bucket names to (see kBuckets in
+// supabase/functions/_shared/buckets.ts, and BloomParseServer.getS3LinkBase). Anything else is refused, so a bad
 // redirect can't turn this worker into an open proxy.
 const S3_HOST = "s3.amazonaws.com";
 const S3_BUCKETS = new Set([
@@ -182,9 +203,10 @@ function textResponse(body, status, cors) {
 //   reconstruct it in links it generates (e.g. og:url). A custom header is
 //   used rather than X-Forwarded-Host because Supabase's edge strips
 //   proxy-managed forwarding headers before the function sees them.
-// - X-Bloom-Worker-Secret: proves the request came through this worker. fs
-//   refuses requests without it, so calling the Supabase URL directly can't
-//   reveal S3 addresses (which can contain uploader emails). It comes from the
+// - X-Bloom-Worker-Secret: proves the request came through this worker. The
+//   functions refuse requests without it, so calling a Supabase URL directly
+//   can't skip Cloudflare's firewall rules, or reveal the S3 addresses that fs
+//   gives us (they can contain uploader emails). It comes from the
 //   BLOOM_WORKER_SECRET worker secret; any value the client sent is replaced,
 //   or removed if the secret isn't configured. Never forwarded to S3.
 function supabaseHeaders(publicUrl, env) {
@@ -460,7 +482,8 @@ export default {
         return handleFs(url, request, headers, fs);
       }
       const response = await proxy(url, request, headers);
-      return match[1] === "social" ? asSocialPage(response) : response;
+      const fixResponse = kResponseFixers.get(match[1]);
+      return fixResponse ? fixResponse(response) : response;
     }
 
     // Not migrated: send to the Azure Functions app.

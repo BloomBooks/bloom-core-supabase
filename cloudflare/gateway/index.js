@@ -23,14 +23,24 @@
  * redirects never followed, provider errors and headers never relayed, the
  * key never in a response or a cache key.
  *
+ * When the worker var GATEWAY_REQUIRE_LOGIN is "true", every request must
+ * also carry a Bloom Library login that is not blocked (see login.js); that
+ * step runs before the module sees the request.
+ *
  * Responses: a 200 carries the provider's body unchanged. Errors are JSON
  * { code, retryAfterSeconds? }, which old Desktops depend on. Codes:
- *   busy         429; the provider is rate limiting us; retry after the wait
- *   badRequest   400 (also 405 for a method other than GET)
- *   unavailable  anything else (unknown service, provider failure, ...)
+ *   busy           429; the provider is rate limiting us; retry after the wait
+ *   badRequest     400 (also 405 for a method other than GET)
+ *   loginRequired  401; no Bloom Library login, or one that is not valid
+ *   blocked        403; the login's account may not use the gateway
+ *   unavailable    anything else (unknown service, provider failure, ...)
+ * These codes, the request headers in login.js and the URL are a contract
+ * that installed Desktops rely on: never rename or reuse them.
  */
 
 import pixabay from "./pixabay.js";
+import { readKv, sha256Hex, writeKvLater } from "./kv.js";
+import { checkLogin, LOGIN_HEADERS } from "./login.js";
 
 // The registered services, by the name in the URL.
 export const SERVICES = new Map([[pixabay.name, pixabay]]);
@@ -75,9 +85,21 @@ function errorResponse(status, code, retryAfterSeconds) {
 
 // One log line per request: the service, whether the cache answered
 // ("hit"), was asked and missed ("miss") or wasn't reached ("none"), the
-// status we answered with and, for failures, why. Workers logs index it.
-function logRequest(service, cache, status, reason) {
-  console.log(JSON.stringify({ gateway: service, cache, status, reason }));
+// status we answered with and, for failures, why. With the login step on, it
+// also names the Parse user and the login's KV key (never the token), so a
+// blocked user's cached logins can be found and deleted. Workers logs index
+// it.
+function logRequest(service, cache, status, reason, login) {
+  console.log(
+    JSON.stringify({
+      gateway: service,
+      cache,
+      status,
+      reason,
+      user: login?.userId,
+      login: login?.loginKey,
+    })
+  );
 }
 
 // The KV key for a request: a hash of the service and its normalized
@@ -86,38 +108,7 @@ function logRequest(service, cache, status, reason) {
 // so it can't end up in KV.
 async function cacheKeyFor(service, params) {
   const canonical = JSON.stringify([service, Object.entries(params)]);
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(canonical)
-  );
-  const hex = Array.from(new Uint8Array(digest), (b) =>
-    b.toString(16).padStart(2, "0")
-  ).join("");
-  return `${service}:${hex}`;
-}
-
-// Reads a cached body, or null. A missing binding or a KV error is a miss:
-// the provider can still answer.
-async function readCache(env, cacheKey) {
-  try {
-    return await env[CACHE_BINDING].get(cacheKey);
-  } catch (err) {
-    console.error(`Gateway cache read failed: ${err.message}`);
-    return null;
-  }
-}
-
-// Stores a body in the background, after the response has gone. A failed
-// write (or a missing binding) is logged and otherwise ignored.
-function writeCache(env, ctx, cacheKey, body, seconds) {
-  const write = (async () => {
-    try {
-      await env[CACHE_BINDING].put(cacheKey, body, { expirationTtl: seconds });
-    } catch (err) {
-      console.error(`Gateway cache write failed: ${err.message}`);
-    }
-  })();
-  ctx.waitUntil(write);
+  return `${service}:${await sha256Hex(canonical)}`;
 }
 
 // The provider request a module gets unless it brings its own: a GET to its
@@ -177,6 +168,7 @@ export async function handleGateway(
       headers: {
         ...CORS_HEADERS,
         "Access-Control-Allow-Methods": "GET, OPTIONS",
+        "Access-Control-Allow-Headers": LOGIN_HEADERS.join(", "),
         "Access-Control-Max-Age": "86400",
       },
     });
@@ -186,35 +178,50 @@ export async function handleGateway(
     return errorResponse(405, "badRequest");
   }
 
-  // 2. The module turns the request into the provider's parameters.
+  // Every log line from here on names the login, once there is one.
+  let login;
+  const log = (cache, status, reason) =>
+    logRequest(service, cache, status, reason, login);
+
+  // 2. The caller's login, when the switch requires one.
+  if (env.GATEWAY_REQUIRE_LOGIN === "true") {
+    login = await checkLogin(request, env[CACHE_BINDING], ctx);
+    if (login.status) {
+      log("none", login.status, login.reason);
+      return errorResponse(login.status, login.code);
+    }
+  }
+
+  // 3. The module turns the request into the provider's parameters.
   const normalized = module.normalize(
     match[2],
     new URL(request.url).searchParams
   );
   if (normalized.error) {
     const status = normalized.notFound ? 404 : 400;
-    logRequest(service, "none", status, normalized.error);
+    log("none", status, normalized.error);
     return errorResponse(status, normalized.notFound ? "unavailable" : "badRequest");
   }
   const params = normalized.params;
 
-  // 3. The cache. cacheKey is null when the module doesn't cache.
+  // 4. The cache. cacheKey is null when the module doesn't cache.
   const cacheKey = module.cacheSeconds > 0
     ? await cacheKeyFor(service, params)
     : null;
   if (cacheKey) {
-    const cached = await readCache(env, cacheKey);
-    if (cached !== null) {
-      logRequest(service, "hit", 200);
+    // A missing binding or a KV error is a miss: the provider can still answer.
+    const cached = await readKv(env[CACHE_BINDING], cacheKey);
+    if (typeof cached === "string") {
+      log("hit", 200);
       return jsonResponse(cached, 200);
     }
   }
   const cache = cacheKey ? "miss" : "none";
 
-  // 4. The provider request, built from scratch.
+  // 5. The provider request, built from scratch.
   const key = env[module.secretName];
   if (!key) {
-    logRequest(service, cache, 502, `${module.secretName} is not set`);
+    log(cache, 502, `${module.secretName} is not set`);
     return errorResponse(502, "unavailable");
   }
   const built = (module.buildRequest ?? defaultBuildRequest)(module, params, key);
@@ -225,11 +232,11 @@ export async function handleGateway(
     upstreamUrl = null;
   }
   if (!upstreamUrl || upstreamUrl.origin !== new URL(module.upstreamUrl).origin) {
-    logRequest(service, cache, 502, "request outside the upstream origin");
+    log(cache, 502, "request outside the upstream origin");
     return errorResponse(502, "unavailable");
   }
 
-  // 5. The response. Only a 200's body is read; an error's is released.
+  // 6. The response. Only a 200's body is read; an error's is released.
   //    A runtime error's message can quote the request URL, which may hold
   //    the key, so the key is replaced before the message is logged.
   let upstream;
@@ -252,30 +259,30 @@ export async function handleGateway(
     const message = String(err?.message)
       .replaceAll(key, "[key]")
       .replaceAll(encodeURIComponent(key), "[key]");
-    logRequest(service, cache, 502, `upstream request failed: ${err?.name}: ${message}`);
+    log(cache, 502, `upstream request failed: ${err?.name}: ${message}`);
     return errorResponse(502, "unavailable");
   }
   if (upstream.status === 429) {
-    logRequest(service, cache, 429);
+    log(cache, 429);
     return errorResponse(429, "busy", retryAfterSeconds(module, upstream));
   }
   if (upstream.status !== 200) {
-    logRequest(service, cache, 502, `upstream ${upstream.status}`);
+    log(cache, 502, `upstream ${upstream.status}`);
     return errorResponse(502, "unavailable");
   }
   if (body.includes(key)) {
-    logRequest(service, cache, 502, "upstream response contains the key");
+    log(cache, 502, "upstream response contains the key");
     return errorResponse(502, "unavailable");
   }
   try {
     JSON.parse(body);
   } catch {
-    logRequest(service, cache, 502, "upstream response is not JSON");
+    log(cache, 502, "upstream response is not JSON");
     return errorResponse(502, "unavailable");
   }
   if (cacheKey) {
-    writeCache(env, ctx, cacheKey, body, module.cacheSeconds);
+    writeKvLater(env[CACHE_BINDING], ctx, cacheKey, body, module.cacheSeconds);
   }
-  logRequest(service, cache, 200);
+  log(cache, 200);
   return jsonResponse(body, 200);
 }

@@ -11,12 +11,14 @@ import {
   handleGateway,
   SERVICES,
 } from "../../../cloudflare/gateway/index.js";
+// @ts-ignore: untyped JS module
+import { PARSE_SERVERS } from "../../../cloudflare/gateway/login.js";
 
 const kSupabaseHost = "project.supabase.co";
 const kWorkerSecret = "test-worker-secret";
 const env: Record<string, unknown> = {
   // The functions these tests route to Supabase.
-  SUPABASE_FUNCTIONS: ["fs", "social", "subscriptionInfo"],
+  SUPABASE_FUNCTIONS: ["fs", "social", "subscriptionInfo", "opds"],
   SUPABASE_FUNCTIONS_HOST: kSupabaseHost,
   BLOOM_WORKER_SECRET: kWorkerSecret,
 };
@@ -505,6 +507,34 @@ Deno.test({
 });
 
 Deno.test({
+  name: "worker opds - serves a feed as XML, without the page sandbox",
+  fn: async () => {
+    const feed = '<?xml version="1.0" encoding="UTF-8"?><feed/>';
+    await withFetch(supabaseTextPlain(feed, 200), null, async () => {
+      const response = await get("/v1/opds?lang=fr");
+      assertEquals(response.status, 200);
+      assertEquals(
+        response.headers.get("content-type"),
+        "application/xml; charset=utf-8"
+      );
+      assertEquals(response.headers.get("content-security-policy"), null);
+      assertEquals(await response.text(), feed);
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - leaves error messages as plain text",
+  fn: async () => {
+    await withFetch(supabaseTextPlain("Keys are of the form ...", 403), null, async () => {
+      const response = await get("/v1/opds?key=foo");
+      assertEquals(response.status, 403);
+      assertEquals(response.headers.get("content-type"), "text/plain");
+    });
+  },
+});
+
+Deno.test({
   name: "worker - leaves other functions' content type alone",
   fn: async () => {
     await withFetch(supabaseTextPlain("{}", 200), null, async () => {
@@ -526,6 +556,7 @@ Deno.test({
         async (run) => {
           await run.get("/v1/social?bookId=x");
           await run.get("/v1/subscriptionInfo/x");
+          await run.get("/v1/opds?lang=en");
           hosts = run.calls.map((call) => new URL(call.url).hostname);
         },
         { ORIGIN_HOST: "azure.example.net", SUPABASE_FUNCTIONS: functions }
@@ -533,16 +564,17 @@ Deno.test({
       return hosts;
     };
 
-    // Production's list keeps subscriptionInfo on Azure.
+    // Production's list keeps subscriptionInfo and opds on Azure.
     assertEquals(await destinations(["fs", "social"]), [
       kSupabaseHost,
       "azure.example.net",
+      "azure.example.net",
     ]);
-    // Staging's list sends both to Supabase.
-    assertEquals(await destinations(["fs", "social", "subscriptionInfo"]), [
-      kSupabaseHost,
-      kSupabaseHost,
-    ]);
+    // Staging's list sends all three to Supabase.
+    assertEquals(
+      await destinations(["fs", "social", "subscriptionInfo", "opds"]),
+      [kSupabaseHost, kSupabaseHost, kSupabaseHost]
+    );
     // Without the list, the worker fails rather than sending everything to Azure.
     for (const missing of [undefined, "fs,social"]) {
       await assertRejects(() => destinations(missing), Error, "SUPABASE_FUNCTIONS");
@@ -895,11 +927,11 @@ interface GatewayRun {
   get: (path: string, init?: RequestInit) => Promise<Response>;
 }
 
-// Runs `fn` with global fetch answering every provider call with
-// `upstream()`, a fresh KV, and console output captured. `extraEnv`
+// Runs `fn` with global fetch answering every outgoing call with
+// `upstream(url)`, a fresh KV, and console output captured. `extraEnv`
 // overrides the worker's env (undefined removes a binding).
 async function withGateway(
-  upstream: () => Response,
+  upstream: (url: string) => Response,
   fn: (run: GatewayRun) => Promise<void>,
   extraEnv: Record<string, unknown> = {}
 ) {
@@ -910,11 +942,9 @@ async function withGateway(
   const calls: UpstreamCall[] = [];
   const logs: string[] = [];
   globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
-    calls.push({
-      url: input instanceof Request ? input.url : input.toString(),
-      init: init ?? {},
-    });
-    return Promise.resolve(upstream());
+    const url = input instanceof Request ? input.url : input.toString();
+    calls.push({ url, init: init ?? {} });
+    return Promise.resolve(upstream(url));
   }) as typeof fetch;
   console.log = (line: string) => logs.push(line);
   console.error = () => {};
@@ -1443,6 +1473,288 @@ Deno.test({
       );
       await assertGatewayError(response, 502, "unavailable");
       assertEquals(run.calls.length, 0);
+    });
+  },
+});
+
+// ---------------------------------------------------------------------------
+// The gateway's login step (gateway/login.js)
+// ---------------------------------------------------------------------------
+
+const kToken = "r:session-token-0123456789abcdef";
+const kUserId = "parseUser42";
+const kLoginKeyPattern = /^login:[0-9a-f]{64}$/;
+
+// Bloom's headers for a login; `env` is the X-Bloom-Parse-Env value.
+const loginHeaders = (token = kToken, env?: string) => ({
+  headers: {
+    "X-Bloom-Session-Token": token,
+    ...(env === undefined ? {} : { "X-Bloom-Parse-Env": env }),
+  },
+});
+
+const parseUser = () =>
+  new Response(JSON.stringify({ objectId: kUserId, username: "someone" }), { status: 200 });
+// What Parse answers for a session token it doesn't know.
+const parseBadToken = () =>
+  new Response(JSON.stringify({ code: 209, error: "Invalid session token" }), {
+    status: 400,
+  });
+
+// Runs `fn` with the login step on, Parse's users/me answered by `parse()`
+// and every other call answered as Pixabay.
+function withLogin(
+  fn: (run: GatewayRun) => Promise<void>,
+  parse: () => Response = parseUser,
+  extraEnv: Record<string, unknown> = {}
+) {
+  return withGateway(
+    (url) => (url.includes("/users/me") ? parse() : pixabayOk()),
+    fn,
+    { GATEWAY_REQUIRE_LOGIN: "true", ...extraEnv }
+  );
+}
+
+// A Pixabay search, by default with Bloom's login headers.
+const search = (run: GatewayRun, init: RequestInit = loginHeaders(), query = "?q=cat") =>
+  run.get(`/v1/gateway/pixabay${query}`, init);
+
+const parseCalls = (run: GatewayRun) =>
+  run.calls.filter((c) => c.url.includes("/users/me"));
+const pixabayCalls = (run: GatewayRun) =>
+  run.calls.filter((c) => c.url.startsWith("https://pixabay.com/"));
+const loginPuts = (run: GatewayRun) =>
+  run.kv.puts.filter((p) => p.key.startsWith("login:"));
+
+Deno.test({
+  name: "gateway login - with the switch off, no login is needed and Parse is never asked",
+  fn: async () => {
+    for (const value of [undefined, "false", "TRUE"]) {
+      await withLogin(async (run) => {
+        assertEquals((await search(run, {})).status, 200);
+        assertEquals(parseCalls(run).length, 0);
+      }, parseUser, { GATEWAY_REQUIRE_LOGIN: value });
+    }
+  },
+});
+
+Deno.test({
+  name: "gateway login - no token is 401 loginRequired, before Parse, the module or Pixabay",
+  fn: async () => {
+    await withLogin(async (run) => {
+      await assertGatewayError(await search(run, {}), 401, "loginRequired");
+      await assertGatewayError(await search(run, loginHeaders("   ")), 401, "loginRequired");
+      // The login step runs before the module, so even a bad request is 401.
+      await assertGatewayError(await search(run, {}, "?page=1"), 401, "loginRequired");
+      assertEquals(run.calls.length, 0);
+      assertEquals(JSON.parse(run.logs[0]).reason, "no login");
+    });
+  },
+});
+
+Deno.test({
+  name: "gateway login - a token Parse refuses is 401 and is not cached",
+  fn: async () => {
+    await withLogin(async (run) => {
+      await assertGatewayError(await search(run), 401, "loginRequired");
+      await assertGatewayError(await search(run), 401, "loginRequired");
+      assertEquals(parseCalls(run).length, 2);
+      assertEquals(pixabayCalls(run).length, 0);
+      assertEquals(run.kv.puts.length, 0);
+      assertEquals(JSON.parse(run.logs[0]).reason, "bad login");
+    }, parseBadToken);
+  },
+});
+
+Deno.test({
+  name: "gateway login - a valid token is checked with production Parse, then kept in KV for an hour",
+  fn: async () => {
+    await withLogin(async (run) => {
+      const response = await search(run, loginHeaders(kToken, "prod"));
+      assertEquals(response.status, 200);
+      assertEquals(await response.text(), kPixabayBody);
+
+      const [parse] = parseCalls(run);
+      assertEquals(parse.url, `${PARSE_SERVERS.prod.url}/users/me`);
+      const sent = new Headers(parse.init.headers);
+      assertEquals(sent.get("x-parse-application-id"), PARSE_SERVERS.prod.appId);
+      assertEquals(sent.get("x-parse-session-token"), kToken);
+      assertEquals(parse.init.redirect, "manual");
+
+      // The login is cached under a key that doesn't hold the token.
+      const [put] = loginPuts(run);
+      assertEquals(put.value, kUserId);
+      assertEquals(put.options, { expirationTtl: 60 * 60 });
+      assert(kLoginKeyPattern.test(put.key), put.key);
+
+      // Pixabay never gets the caller's login headers.
+      const pixabaySent = new Headers(pixabayCalls(run)[0].init.headers);
+      assertEquals(pixabaySent.get("x-bloom-session-token"), null);
+
+      // The next search, a different one, needs no Parse call. A missing
+      // X-Bloom-Parse-Env means production, so it finds the same login.
+      assertEquals((await search(run, loginHeaders(), "?q=dog")).status, 200);
+      assertEquals(parseCalls(run).length, 1);
+      assertEquals(loginPuts(run).length, 1);
+    });
+  },
+});
+
+Deno.test({
+  name: "gateway login - a sandbox login is checked with the sandbox Parse",
+  fn: async () => {
+    await withLogin(async (run) => {
+      for (const env of ["dev", " DEV "]) {
+        assertEquals((await search(run, loginHeaders(kToken, env))).status, 200);
+      }
+      const [parse] = parseCalls(run);
+      assertEquals(parse.url, `${PARSE_SERVERS.dev.url}/users/me`);
+      assertEquals(
+        new Headers(parse.init.headers).get("x-parse-application-id"),
+        PARSE_SERVERS.dev.appId
+      );
+      // The second came from KV.
+      assertEquals(parseCalls(run).length, 1);
+
+      // The same token as a production login is a different login.
+      await search(run, loginHeaders(kToken, "prod"));
+      assertEquals(parseCalls(run)[1].url, `${PARSE_SERVERS.prod.url}/users/me`);
+      assertEquals(new Set(loginPuts(run).map((p) => p.key)).size, 2);
+    });
+  },
+});
+
+Deno.test({
+  name: "gateway login - a blocked user is 403 blocked, and their login is not cached",
+  fn: async () => {
+    await withLogin(async (run) => {
+      run.kv.store.set(`blocked-user:${kUserId}`, "spamming searches");
+      await assertGatewayError(await search(run), 403, "blocked");
+      await assertGatewayError(await search(run), 403, "blocked");
+      assertEquals(pixabayCalls(run).length, 0);
+      assertEquals(loginPuts(run).length, 0);
+      assertEquals(parseCalls(run).length, 2);
+      const log = JSON.parse(run.logs[0]);
+      assertEquals([log.status, log.reason, log.user], [403, "blocked user", kUserId]);
+    });
+  },
+});
+
+Deno.test({
+  name: "gateway login - a block reaches a cached login when it expires, or at once when its key is deleted",
+  fn: async () => {
+    await withLogin(async (run) => {
+      assertEquals((await search(run)).status, 200);
+      run.kv.store.set(`blocked-user:${kUserId}`, "blocked");
+
+      // Still cached: the blocked list is read only with Parse.
+      assertEquals((await search(run)).status, 200);
+
+      // Deleting the logged login key (or its expiry) sends the next search
+      // to Parse, which finds the block.
+      const loginKey = JSON.parse(run.logs[0]).login;
+      assert(run.kv.store.delete(loginKey), loginKey);
+      await assertGatewayError(await search(run), 403, "blocked");
+    });
+  },
+});
+
+Deno.test({
+  name: "gateway login - when Parse can't answer, the gateway is unavailable, not asking for a login",
+  fn: async () => {
+    for (const parse of [
+      // Parse's other refusals are about us, not the caller's token: a rate
+      // limit, a wrong app id, a wrong URL.
+      () => new Response(JSON.stringify({ code: 155, error: "rate limited" }), { status: 429 }),
+      () => new Response(JSON.stringify({ error: "unauthorized" }), { status: 403 }),
+      () => new Response("not found", { status: 404 }),
+      () => new Response("{}", { status: 401 }),
+      () => new Response("down", { status: 500 }),
+      () => new Response("moved", { status: 302, headers: { location: "https://x.example/" } }),
+      () => new Response("<html>", { status: 200 }),
+      () => new Response(JSON.stringify({ username: "no id" }), { status: 200 }),
+      (): Response => {
+        throw new TypeError("network down");
+      },
+    ]) {
+      await withLogin(async (run) => {
+        await assertGatewayError(await search(run), 502, "unavailable");
+        assertEquals(pixabayCalls(run).length, 0);
+        assertEquals(run.kv.puts.length, 0);
+      }, parse);
+    }
+  },
+});
+
+Deno.test({
+  name: "gateway login - a KV failure still checks the login with Parse",
+  fn: async () => {
+    // Reads fail: Parse answers every time, and the blocked list can't be
+    // read, so the login is not cached.
+    await withLogin(async (run) => {
+      run.kv.failReads = true;
+      assertEquals((await search(run)).status, 200);
+      assertEquals((await search(run)).status, 200);
+      assertEquals(parseCalls(run).length, 2);
+      assertEquals(loginPuts(run).length, 0);
+    });
+    // Writes fail: the search still answers.
+    await withLogin(async (run) => {
+      run.kv.failWrites = true;
+      assertEquals((await search(run)).status, 200);
+    });
+  },
+});
+
+Deno.test({
+  name: "gateway login - a search already in the cache still needs a login",
+  fn: async () => {
+    await withLogin(async (run) => {
+      assertEquals((await search(run)).status, 200);
+      await assertGatewayError(await search(run, {}), 401, "loginRequired");
+      assertEquals(pixabayCalls(run).length, 1);
+    });
+  },
+});
+
+Deno.test({
+  name: "gateway login - the CORS preflight allows Bloom's login headers",
+  fn: async () => {
+    await withLogin(async (run) => {
+      const preflight = await search(run, { method: "OPTIONS" });
+      assertEquals(preflight.status, 204);
+      const allowed = (preflight.headers.get("access-control-allow-headers") ?? "")
+        .split(",")
+        .map((h) => h.trim().toLowerCase());
+      assertEquals(allowed.sort(), ["x-bloom-parse-env", "x-bloom-session-token"]);
+      assertEquals(run.calls.length, 0);
+    });
+  },
+});
+
+Deno.test({
+  name: "gateway login - logs name the user and the login's KV key, never the token",
+  fn: async () => {
+    await withLogin(async (run) => {
+      await search(run);
+      await search(run);
+      await search(run, loginHeaders(), "?page=0");
+      run.kv.store.set(`blocked-user:${kUserId}`, "blocked");
+      await search(run, loginHeaders("r:another-token"));
+      assertEquals(run.logs.length, 4);
+      const loginKey = loginPuts(run)[0].key;
+      for (const line of run.logs) {
+        assert(!line.includes(kToken), line);
+        assert(!line.includes("another-token"), line);
+        const log = JSON.parse(line);
+        assertEquals(log.user, kUserId, line);
+        assert(kLoginKeyPattern.test(log.login), line);
+      }
+      assertEquals(
+        run.logs.slice(0, 3).map((l) => JSON.parse(l).login),
+        [loginKey, loginKey, loginKey]
+      );
+      assertEquals(run.logs.map((l) => JSON.parse(l).status), [200, 200, 400, 403]);
     });
   },
 });
