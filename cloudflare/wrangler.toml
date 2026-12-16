@@ -42,10 +42,26 @@ SUPABASE_FUNCTIONS = [
 # check on. See README.md, "The login step".
 GATEWAY_REQUIRE_LOGIN = "true"
 
-# The gateway's cache of provider responses (see gateway/index.js).
+# The gateway's cache of provider responses (see gateway/index.js). It also
+# holds the gateway's logins and blocked users, and the answers about OPDS keys
+# (under `opds-key:`, see opds.js).
 [[kv_namespaces]]
 binding = "GATEWAY_CACHE"
 id = "4cb143d919be4414a5c08bf60a4f26a3"
+
+# /v1/opds: 30 feed pages a minute per account, counted by account id (see
+# opds.js). namespace_id is any number unique in the Cloudflare account;
+# Cloudflare makes the namespace on the first deploy.
+[[ratelimits]]
+name = "OPDS_RATE_LIMITER"
+namespace_id = "17460"
+simple = { limit = 30, period = 60 }
+
+# /v1/opds looks keys up in Parse as the catalog-service user, whose password
+# is the worker secret BLOOM_PARSE_CATALOG_SERVICE_PASSWORD (the same value as
+# the Supabase secret of that name), set with `npx wrangler secret put
+# BLOOM_PARSE_CATALOG_SERVICE_PASSWORD` (plus `--env staging` for staging).
+# The Parse application ids are public and live in parse.js.
 
 # Workers logs: the gateway logs each request (service, cache hit or miss,
 # status). Traces stay off: a trace could record the provider request's URL,
@@ -88,6 +104,12 @@ GATEWAY_REQUIRE_LOGIN = "true"
 [[env.staging.kv_namespaces]]
 binding = "GATEWAY_CACHE"
 id = "35122210d71e41dfb97b3d849b76f1f9"
+
+# Its own count, apart from production's.
+[[env.staging.ratelimits]]
+name = "OPDS_RATE_LIMITER"
+namespace_id = "17461"
+simple = { limit = 30, period = 60 }
 
 [env.staging.observability]
 enabled = true

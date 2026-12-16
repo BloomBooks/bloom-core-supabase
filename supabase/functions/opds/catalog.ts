@@ -7,6 +7,7 @@ import {
 } from "../_shared/utils.ts";
 import { DefaultApiBaseUrl } from "./fsLinks.ts";
 import { parsePageParam } from "./params.ts";
+import { AccountLinks, addSuffix } from "./linkSuffix.ts";
 
 const kOpdsNavigationTypeAttribute = `type="application/atom+xml;profile=opds-catalog;kind=navigation"`;
 
@@ -85,7 +86,14 @@ export type CatalogParams = {
   src?: Environment; // which Parse server; undefined means the default
   // which page of an acquisition feed (1-based; undefined means the first)
   page?: number;
+  accountLinks?: AccountLinks; // what the links carry for the account; undefined means nothing
 };
+
+// The account a page is for. One with no user stands for every account with
+// its embargo days, and the page then names none of them.
+export type CatalogAccount = Partial<
+  Pick<ApiAccount, "user" | "referrerTag" | "embargoDays">
+>;
 
 export default class Catalog {
   public static DefaultEmbargoDays = 90; // unit tests will set this to 0 because else everything is just to fragile as things age
@@ -93,7 +101,7 @@ export default class Catalog {
   public static async getCatalog(
     baseUrl: string,
     params: CatalogParams,
-    apiAccount?: ApiAccount,
+    apiAccount?: CatalogAccount,
     skipServerElementsForFastTesting?: boolean,
     // for tests, which page with a small size
     pageSize: number = OPDS_PAGE_SIZE
@@ -168,7 +176,7 @@ export default class Catalog {
   private static makeRootXml(
     baseUrl: string,
     params: CatalogParams,
-    apiAccount?: ApiAccount
+    apiAccount?: CatalogAccount
   ): string {
     const header = this.makeHeaderElements(apiAccount);
     return `<?xml version="1.0" encoding="UTF-8"?>
@@ -193,7 +201,7 @@ export default class Catalog {
     title: string,
     baseUrl: string
   ): string {
-    const ambientParameters: string = Catalog.GetParamsForHref(params, "?");
+    const ambientParameters: string = Catalog.GetParamsForHref(params);
     return `<entry>
                 <id>${title.split(" ").join("-")}</id>
                 <title>${title}</title>
@@ -206,16 +214,18 @@ export default class Catalog {
     params: CatalogParams,
     baseUrl: string
   ): string {
-    const selfUrl: string = baseUrl + this.GetParamsForHref(params, "?");
+    const selfUrl: string = baseUrl + this.GetParamsForHref(params);
     const firstPageUrl: string =
-      baseUrl + this.GetParamsForHref(params, "?", ["page"]);
+      baseUrl + this.GetParamsForHref(params, ["page"]);
 
     return (
       `<link rel="self" href="${selfUrl}" ${kOpdsNavigationTypeAttribute}/>` +
       // TODO: is this "start" really supposed to point to the same url as we're on (less the page)? Shouldn't it point to some notion of the root?
       `<link  rel="start" href="${firstPageUrl}" ${kOpdsNavigationTypeAttribute}/>` +
       // TODO is this "up" really always to the root? My guess is that's true only if you have only two levels?
-      `<link rel="up" href="${baseUrl}" ${kOpdsNavigationTypeAttribute}/>`
+      `<link rel="up" href="${baseUrl}${
+        params.accountLinks?.up ?? ""
+      }" ${kOpdsNavigationTypeAttribute}/>`
     );
   }
 
@@ -229,7 +239,7 @@ export default class Catalog {
     hasMore: boolean
   ): string {
     const hrefForPage = (n: number) =>
-      baseUrl + this.GetParamsForHref({ ...params, page: n }, "?");
+      baseUrl + this.GetParamsForHref({ ...params, page: n });
     let links = `<link rel="first" href="${hrefForPage(1)}" ${kOpdsNavigationTypeAttribute}/>`;
     if (page > 1) {
       links += `<link rel="previous" href="${hrefForPage(page - 1)}" ${kOpdsNavigationTypeAttribute}/>`;
@@ -240,12 +250,10 @@ export default class Catalog {
     return links;
   }
 
-  private static getEmbargoDays(apiAccount?: ApiAccount): number {
-    if (!apiAccount || apiAccount.embargoDays === undefined) {
-      return Catalog.DefaultEmbargoDays;
-    }
-
-    return apiAccount.embargoDays;
+  private static getEmbargoDays(
+    apiAccount: CatalogAccount | undefined
+  ): number {
+    return apiAccount?.embargoDays ?? Catalog.DefaultEmbargoDays;
   }
 
   static getNamespaceDeclarations(): string {
@@ -254,7 +262,9 @@ export default class Catalog {
       : 'xmlns="http://www.w3.org/2005/Atom" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:bloom="https://bloomlibrary.org/opds" xmlns:opds="http://opds-spec.org/2010/catalog"';
   }
 
-  private static makeHeaderElements(apiAccount?: ApiAccount): string {
+  private static makeHeaderElements(
+    apiAccount: CatalogAccount | undefined
+  ): string {
     return `${this.getXmlCommentsAboutAccount(apiAccount)}
         <id>https://bloomlibrary.org</id>
         <title>Bloom Library Books</title>
@@ -262,23 +272,29 @@ export default class Catalog {
       `;
   }
 
-  private static getXmlCommentsAboutAccount(apiAccount?: ApiAccount): string {
+  private static getXmlCommentsAboutAccount(
+    apiAccount: CatalogAccount | undefined
+  ): string {
     if (!apiAccount) {
       return "<!-- We are discontinuing anonymous API access soon. YOU SHOULD GET A KEY FROM US ASAP -->";
-    } else {
-      return ` <!-- username: ${xmlCommentText(
-        apiAccount.user.username
-      )}  --> <!-- ReferrerTag: ${xmlCommentText(
-        apiAccount.referrerTag || "(missing)"
-      )}  -->  <!-- Embargo days: ${this.getEmbargoDays(apiAccount)} days -->`;
     }
+    const embargoComment = `<!-- Embargo days: ${this.getEmbargoDays(
+      apiAccount
+    )} days -->`;
+    if (!apiAccount.user) {
+      return ` ${embargoComment}`;
+    }
+    return ` <!-- username: ${xmlCommentText(
+      apiAccount.user.username
+    )}  --> <!-- ReferrerTag: ${xmlCommentText(
+      apiAccount.referrerTag || "(missing)"
+    )}  -->  ${embargoComment}`;
   }
 
   // give the parameter portion of the url to use in hrefs, in a way
   // that preserves our current parameters and also is concise
   private static GetParamsForHref(
     params: CatalogParams,
-    startWith: "?" | "&",
     omitParams?: string[]
   ): string {
     const paramSpecs = [
@@ -335,8 +351,7 @@ export default class Catalog {
           )}`
       )
       .join("&amp;");
-    const start = startWith === "&" ? "&amp;" : startWith;
-    return r ? start + r : "";
+    return addSuffix(r ? `?${r}` : "", params.accountLinks?.navigation);
   }
 
   // Get all the language links for the given type of catalog and desired language.
@@ -391,7 +406,6 @@ export default class Catalog {
                         baseUrl +
                         this.GetParamsForHref(
                           { ...params, lang: lang.isoCode },
-                          "?",
                           ["tag", "page"]
                         )
                       }"
@@ -432,6 +446,11 @@ export default class Catalog {
         BookEntry.getCatalogConditions(!!params.epub, params.lang),
         kBookFieldsForEntry
       );
+      if (books.length > 0 && params.ref?.startsWith("http")) {
+        throw new Error(
+          `Referrer tag, ${params.ref} looks like a rel or href.`
+        );
+      }
       hasMore = books.length > count;
       entries += books
         .slice(0, count)
@@ -440,7 +459,7 @@ export default class Catalog {
             book,
             !!params.epub,
             params.lang || "",
-            params.ref || "",
+            params.accountLinks?.book,
             parseServer.getEnvironment(),
             apiBaseUrl
           )

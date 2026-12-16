@@ -67,7 +67,7 @@ that is not blocked, so that each use of our keys is tied to an account we can l
   dev` for a login to the sandbox (dev.bloomlibrary.org); anything else means production. Desktop
   sends these from 6.5 on (BL-17414). The CORS preflight allows both headers.
 - The worker checks the token with Parse's `users/me` (production, or the sandbox for a `dev`
-  login; `PARSE_SERVERS` in `login.js`) and keeps a valid login in the `GATEWAY_CACHE` namespace for an
+  login; `PARSE_SERVERS` in `parse.js`) and keeps a valid login in the `GATEWAY_CACHE` namespace for an
   hour, under `login:<sha256 of env and token>`, so Parse sees about one call per user per hour.
 - No token, or one Parse refuses: 401 `{"code":"loginRequired"}`. A blocked user: 403
   `{"code":"blocked"}`. Parse failing: 502 `{"code":"unavailable"}`, so nobody is told to sign in
@@ -75,8 +75,9 @@ that is not blocked, so that each use of our keys is tied to an account we can l
 - The token is never logged. Each log line names the Parse user (`user`) and the login's KV key
   (`login`), which is not a credential.
 - Each new login is a KV write, and the Workers Free plan allows 1,000 a day for the whole account,
-  shared with the search cache. Over that, nobody is refused: logins and new searches just aren't
-  remembered until the next day, so Parse and Pixabay are asked more often.
+  shared with the search cache and the OPDS key answers (one write per key, valid or not, each 5
+  minutes it is in use). Over that, nobody is refused: logins, new searches and key answers just
+  aren't remembered until the next day, so Parse and Pixabay are asked more often.
 
 **Blocking a user.** The blocked list is read only when the worker asks Parse, so a block reaches a
 user whose login is cached within the hour. To block someone (production shown; add
@@ -129,6 +130,86 @@ curl -sD - "${LOGIN[@]}" "https://staging-api.bloomlibrary.org/v1/gateway/pixaba
 curl -sD - "${LOGIN[@]}" "https://staging-api.bloomlibrary.org/v1/gateway/pixabay?page=1"
 # 404 {"code":"unavailable"}
 curl -sD - "https://staging-api.bloomlibrary.org/v1/gateway/nosuchservice"
+```
+
+## opds: the key check, the per-account limit and the shared feed cache
+
+`/v1/opds` (when the environment's `SUPABASE_FUNCTIONS` lists `opds`) goes through
+[`opds.js`](opds.js) before the function. Its header comment holds the details; in short:
+
+- **Key check.** The key comes as `?key=<username>:<id>`, the same keys Azure accepted, and only
+  there: an `Authorization` header is ignored and never passed on. The worker looks the key up in
+  Parse as the function does and keeps each answer, valid or not, in the `GATEWAY_CACHE` KV
+  namespace (shared with the gateway) for 5 minutes, under `opds-key:<sha256 of src and key>`, so
+  a deleted key stops working within 5 minutes. A request without a valid key gets the function's
+  own status and text: 401 without a key (Azure answered those with an anonymous feed), 403 for a
+  bad one, 503 when Parse can't be asked (not cached). After the check the account is named by
+  `<src>:<the user's objectId>`, never by the key, and the worker never logs a key (at most its
+  last 4 characters).
+- **Limit.** 30 feed pages a minute per account, counted by the `OPDS_RATE_LIMITER` binding;
+  over that, 429 with `Retry-After: 60`. Cloudflare counts rate limits in each of its locations
+  separately, so a client spread across locations can get somewhat more. The zone's per-IP
+  rules stay in place in front of the worker.
+- **Feed cache.** The worker asks the function for a page without the key or `ref`, sending
+  the worker secret and the account's embargo days (`X-Bloom-Opds-Embargo-Days`); the function
+  then writes placeholders where the account's key and referrer tag go, and no account
+  comment. That page is cached for 1 hour in the Workers Cache API (cache `opds-feed`) under its
+  URL (only the catalog's own parameters) plus the embargo days, so every account with that
+  embargo shares it. Each response is that page with the account's own key and referrer tag filled
+  in as it streams (`placeholderFills` in `opds.js`, where the download token will also go). Only
+  200s are cached. The response header `X-Bloom-Opds-Cache` says `hit`, `miss` or `none` (not a GET).
+
+**Setting it up** (staging first, then production). Both environments route opds to Supabase, so
+the order matters: partners are reading production's feeds while this goes out.
+
+1. The Cloudflare account has to be on Workers Paid. Workers Free stops a request at 10 ms of CPU,
+   and filling in a big feed takes far more.
+2. Set the one worker secret the Parse lookup needs, the catalog-service user's password, the
+   same value as the Supabase secret of that name: `npx wrangler secret put
+   BLOOM_PARSE_CATALOG_SERVICE_PASSWORD`, and again with `--env staging`. Without it, the worker
+   answers 503 to every key. The Parse application ids are public and live in `parse.js`, which
+   holds only the production and dev servers: through the worker, `src=unit-test` gets a 400,
+   since that server's id is a secret.
+3. Deploy the function (staging's deploys when its PR merges into `develop`, production's when
+   `develop` merges into `main`). Behind the worker that is already live, the new function writes
+   the same feeds as before, so clients see no change.
+4. Deploy the worker **right after it**. Until then, the old worker passes a client's own headers
+   through, so a client could send `X-Bloom-Opds-Embargo-Days` itself and skip the function's key
+   check. The new worker always sets that header itself.
+
+No firewall change is needed. The zone's custom rule "OPDS requires a key" blocks requests to
+`api.bloomlibrary.org/v1/opds` (and `/v1/catalog`) without a `key=` query argument. For `/v1/opds`,
+the worker refuses those requests too. The rule doesn't cover `staging-api`.
+
+**Other spellings of `/v1/opds`.** Azure ignores case, decodes the path, and merges slashes. So the
+worker treats every path that Azure would take for `/v1/opds` as `/v1/opds` (`isOpdsPath` in
+`opds.js`). However, Cloudflare's route patterns are case-sensitive and don't decode an encoded slash,
+so paths such as `/V1/opds` and `/v1%2Fopds` don't match the route `/v1/*` and go to Azure without
+passing the worker. Azure answers them with a 404, as it does requests sent straight to its own host,
+because its `opds` function has been disabled in production and staging since 2026-12-16. While that
+function is enabled, it answers such requests without requiring a key.
+
+**Never put the new worker in front of the old function.** That function ignores the worker's
+headers and, asked without a key, writes the anonymous page: no `ref`, the default embargo, and no
+placeholder nonce. The worker passes such a page on uncached, without the account's key in its
+links, so a client's next request is refused.
+
+**To roll back,** roll back the worker first (the new function works behind the old worker), and the
+function only after it. Sending opds back to Azure takes one step before anything else: Andrew has to
+enable Azure's `opds` function in the Azure portal, because it answers 404 while it is disabled.
+
+The rate-limit namespaces (`namespace_id` 17460 and 17461) need no setup.
+
+**Verification** (staging shown; `$KEY` is a real OPDS key):
+
+```bash
+# 401 "Please include your API key..."
+curl -s -o /dev/null -w "%{http_code}\n" "https://staging-api.bloomlibrary.org/v1/opds?lang=fr"
+# 200, X-Bloom-Opds-Cache: miss, then hit; the links carry your key
+curl -sD - "https://staging-api.bloomlibrary.org/v1/opds?lang=fr&key=$KEY" -o /dev/null
+# 401 again: a key sent as HTTP Basic credentials is ignored
+curl -sD - -u "$KEY" "https://staging-api.bloomlibrary.org/v1/opds?lang=fr" -o /dev/null
+# The 31st request in a minute: 429 with Retry-After: 60
 ```
 
 ## fs: the worker carries the file bodies
@@ -309,7 +390,7 @@ worker can stay; it passes the old function's 200s through.
 
 `supabase/functions/tests/cloudflare-worker-test.ts` unit-tests the worker under Deno (part of
 `pnpm test`). To run the real worker in `workerd` against a locally served function, copy
-`worker.js`, `gateway/` and `wrangler.toml` to a scratch folder; in the copy change `url.protocol = "https:"`
+the `.js` files, `gateway/` and `wrangler.toml` to a scratch folder; in the copy change `url.protocol = "https:"`
 and `url.port = ""` to `"http:"` and the function's port, and set
 `SUPABASE_FUNCTIONS_HOST = "localhost"`; run `npx wrangler dev --var
 BLOOM_WORKER_SECRET:<the value in your .env.local>` there and curl
@@ -325,8 +406,7 @@ Both workers are live:
 | `bloom-api-router` | `api.bloomlibrary.org/v1/*`, `social.bloomlibrary.org/v1/social*` | `sekpsuviwfhzzznzrdgx.supabase.co` (production project) | (not set — falls through to the zone's origin) |
 
 Each worker routes the functions in its own `SUPABASE_FUNCTIONS` variable in `wrangler.toml` to
-Supabase: production **`fs`, `social` and `opds`** (`opds` from the first deploy after
-it joined the list), staging every function migrated so far. All other
+Supabase: production **`fs`, `social` and `opds`**, staging every function migrated so far. All other
 `/v1/*` traffic still goes to the Azure Functions app. Each function we migrate is a one-line addition — see
 [Ongoing changes](#ongoing-changes-adding-a-function) below.
 
@@ -340,6 +420,9 @@ auth headers get dropped on cross-origin redirects.
 
 - [`worker.js`](worker.js) — the worker's entry point and router (ES module, no dependencies)
 - [`gateway/`](gateway/) — the gateway pipeline, its login step and one module per service
+- [`opds.js`](opds.js) — `/v1/opds`: the key check, the per-account limit and the feed cache
+- [`parse.js`](parse.js) — the Parse servers and `parseFetch`, how the worker calls Parse
+- [`kv.js`](kv.js) — KV helpers (hashing, reads and background writes that never fail a request)
 - [`wrangler.toml`](wrangler.toml) — the deployment config: routes, variables, KV bindings, logs
 
 ## How they were deployed (reference)
@@ -436,7 +519,7 @@ Each migration phase adds the function's name to a worker's `SUPABASE_FUNCTIONS`
 function must answer only the worker (see "The worker secret" above).
 
 A developer's Wrangler login can deploy without the dashboard. Run Wrangler from a scratch
-folder holding a copy of `worker.js`, `gateway/` and `wrangler.toml`, with the `routes` lines
+folder holding a copy of the `.js` files, `gateway/` and `wrangler.toml`, with the `routes` lines
 deleted from the copy, so every other setting deploys as checked in. Then `wrangler versions upload` and
 `wrangler versions deploy <id>@100%`; secrets carry over. Before deploying, note the live
 version (`wrangler deployments status`) for rollback, and check that staging isn't running

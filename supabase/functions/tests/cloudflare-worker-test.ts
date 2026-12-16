@@ -1,4 +1,9 @@
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 
 // The routing worker is plain JS with no dependencies, so Deno can run it
 // directly; these tests cover the fs path, where the worker follows the fs
@@ -12,7 +17,27 @@ import {
   SERVICES,
 } from "../../../cloudflare/gateway/index.js";
 // @ts-ignore: untyped JS module
-import { PARSE_SERVERS } from "../../../cloudflare/gateway/login.js";
+import { PARSE_SERVERS } from "../../../cloudflare/parse.js";
+// @ts-ignore: untyped JS module
+import {
+  FEED_CACHE_NAME,
+  FEED_CACHE_SECONDS,
+  feedSearch,
+  forgetParseSessions,
+  KEY_CACHE_SECONDS,
+  personalizeStream,
+  RATE_LIMIT_PER_MINUTE,
+} from "../../../cloudflare/opds.js";
+import type { ApiAccount } from "../_shared/BloomParseServer.ts";
+import { getApiAccount } from "../opds/apiAccount.ts";
+import { readCatalogParams } from "../opds/params.ts";
+import {
+  kEmbargoDaysHeader,
+  kNonceHeader,
+  placeholder,
+  type PlaceholderName,
+  type PlaceholderStart,
+} from "../opds/placeholders.ts";
 
 const kSupabaseHost = "project.supabase.co";
 const kWorkerSecret = "test-worker-secret";
@@ -507,34 +532,6 @@ Deno.test({
 });
 
 Deno.test({
-  name: "worker opds - serves a feed as XML, without the page sandbox",
-  fn: async () => {
-    const feed = '<?xml version="1.0" encoding="UTF-8"?><feed/>';
-    await withFetch(supabaseTextPlain(feed, 200), null, async () => {
-      const response = await get("/v1/opds?lang=fr");
-      assertEquals(response.status, 200);
-      assertEquals(
-        response.headers.get("content-type"),
-        "application/xml; charset=utf-8"
-      );
-      assertEquals(response.headers.get("content-security-policy"), null);
-      assertEquals(await response.text(), feed);
-    });
-  },
-});
-
-Deno.test({
-  name: "worker opds - leaves error messages as plain text",
-  fn: async () => {
-    await withFetch(supabaseTextPlain("Keys are of the form ...", 403), null, async () => {
-      const response = await get("/v1/opds?key=foo");
-      assertEquals(response.status, 403);
-      assertEquals(response.headers.get("content-type"), "text/plain");
-    });
-  },
-});
-
-Deno.test({
   name: "worker - leaves other functions' content type alone",
   fn: async () => {
     await withFetch(supabaseTextPlain("{}", 200), null, async () => {
@@ -548,32 +545,39 @@ Deno.test({
   name: "worker - each environment's SUPABASE_FUNCTIONS decides what goes to Supabase",
   fn: async () => {
     // The host each request went to (Supabase or the Azure origin), with the
-    // given list of functions routed to Supabase.
+    // given list of functions routed to Supabase, and the status of the opds
+    // request, which has no key.
     const destinations = async (functions: unknown) => {
       let hosts: string[] = [];
+      let opdsStatus = 0;
       await withGateway(
         () => new Response("{}"),
         async (run) => {
           await run.get("/v1/social?bookId=x");
           await run.get("/v1/subscriptionInfo/x");
-          await run.get("/v1/opds?lang=en");
+          opdsStatus = (await run.get("/v1/opds?lang=en")).status;
           hosts = run.calls.map((call) => new URL(call.url).hostname);
         },
         { ORIGIN_HOST: "azure.example.net", SUPABASE_FUNCTIONS: functions }
       );
-      return hosts;
+      return { hosts, opdsStatus };
     };
 
-    // Production's list keeps subscriptionInfo on Azure.
-    assertEquals(await destinations(["fs", "social", "opds"]), [
-      kSupabaseHost,
-      "azure.example.net",
-      kSupabaseHost,
-    ]);
+    // Production's list keeps subscriptionInfo on Azure. opds goes through the
+    // worker's key check first, which refuses a request without a key.
+    assertEquals(await destinations(["fs", "social", "opds"]), {
+      hosts: [kSupabaseHost, "azure.example.net"],
+      opdsStatus: 401,
+    });
+    // Without opds in the list (how to roll it back), it goes to Azure unchecked.
+    assertEquals(await destinations(["fs", "social"]), {
+      hosts: [kSupabaseHost, "azure.example.net", "azure.example.net"],
+      opdsStatus: 200,
+    });
     // Staging's list sends all three to Supabase.
     assertEquals(
       await destinations(["fs", "social", "subscriptionInfo", "opds"]),
-      [kSupabaseHost, kSupabaseHost, kSupabaseHost]
+      { hosts: [kSupabaseHost, kSupabaseHost], opdsStatus: 401 }
     );
     // Without the list, the worker fails rather than sending everything to Azure.
     for (const missing of [undefined, "fs,social"]) {
@@ -927,6 +931,60 @@ interface GatewayRun {
   get: (path: string, init?: RequestInit) => Promise<Response>;
 }
 
+interface WorkerRun {
+  kv: FakeKv;
+  // What the worker sent to console.log and to console.error.
+  logs: string[];
+  errors: string[];
+  // Runs a request through the worker and waits for its background work.
+  get: (path: string, init?: RequestInit) => Promise<Response>;
+}
+
+// Runs `fn` with global fetch answering every outgoing call with
+// `answer(input, url, init)`, a fresh KV, and console output captured.
+// `extraEnv` overrides the worker's env (undefined removes a binding).
+async function withWorker(
+  answer: (
+    input: string | URL | Request,
+    url: string,
+    init: RequestInit
+  ) => Response,
+  extraEnv: Record<string, unknown>,
+  fn: (run: WorkerRun) => Promise<void>
+) {
+  const originalFetch = globalThis.fetch;
+  const originalLog = console.log;
+  const originalError = console.error;
+  const kv = new FakeKv();
+  const logs: string[] = [];
+  const errors: string[] = [];
+  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : input.toString();
+    return Promise.resolve(answer(input, url, init ?? {}));
+  }) as typeof fetch;
+  console.log = (...args: unknown[]) => logs.push(args.join(" "));
+  console.error = (...args: unknown[]) => errors.push(args.join(" "));
+  const workerEnv = { ...env, GATEWAY_CACHE: kv, ...extraEnv };
+  const get = async (path: string, init?: RequestInit) => {
+    const pending: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) };
+    const response = await worker.fetch(
+      new Request(`https://api.bloomlibrary.org${path}`, init),
+      workerEnv,
+      ctx
+    );
+    await Promise.all(pending);
+    return response;
+  };
+  try {
+    await fn({ kv, logs, errors, get });
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.log = originalLog;
+    console.error = originalError;
+  }
+}
+
 // Runs `fn` with global fetch answering every outgoing call with
 // `upstream(url)`, a fresh KV, and console output captured. `extraEnv`
 // overrides the worker's env (undefined removes a binding).
@@ -935,48 +993,15 @@ async function withGateway(
   fn: (run: GatewayRun) => Promise<void>,
   extraEnv: Record<string, unknown> = {}
 ) {
-  const originalFetch = globalThis.fetch;
-  const originalLog = console.log;
-  const originalError = console.error;
-  const kv = new FakeKv();
   const calls: UpstreamCall[] = [];
-  const logs: string[] = [];
-  globalThis.fetch = ((input: string | URL | Request, init?: RequestInit) => {
-    const url = input instanceof Request ? input.url : input.toString();
-    calls.push({ url, init: init ?? {} });
-    return Promise.resolve(upstream(url));
-  }) as typeof fetch;
-  console.log = (line: string) => logs.push(line);
-  console.error = () => {};
-  const workerEnv = {
-    ...env,
-    PIXABAY_KEY: kPixabayKey,
-    GATEWAY_CACHE: kv,
-    ...extraEnv,
-  };
-  const run: GatewayRun = {
-    kv,
-    calls,
-    logs,
-    get: async (path, init) => {
-      const pending: Promise<unknown>[] = [];
-      const ctx = { waitUntil: (p: Promise<unknown>) => pending.push(p) };
-      const response = await worker.fetch(
-        new Request(`https://api.bloomlibrary.org${path}`, init),
-        workerEnv,
-        ctx
-      );
-      await Promise.all(pending);
-      return response;
+  await withWorker(
+    (_input, url, init) => {
+      calls.push({ url, init });
+      return upstream(url);
     },
-  };
-  try {
-    await fn(run);
-  } finally {
-    globalThis.fetch = originalFetch;
-    console.log = originalLog;
-    console.error = originalError;
-  }
+    { PIXABAY_KEY: kPixabayKey, ...extraEnv },
+    ({ kv, logs, get }) => fn({ kv, calls, logs, get })
+  );
 }
 
 const pixabayOk = () =>
@@ -1756,5 +1781,850 @@ Deno.test({
       );
       assertEquals(run.logs.map((l) => JSON.parse(l).status), [200, 200, 400, 403]);
     });
+  },
+});
+
+// ---------------------------------------------------------------------------
+// opds: the key check, the per-account limit and the shared feed cache
+// ---------------------------------------------------------------------------
+
+const kCatalogPassword = "test-catalog-password";
+// Two accounts, as Parse holds them. A key is "<username>:<apiAccount id>".
+const kAccountObjectId = "AcctSecret1234";
+const kUsername = "pat@example.com";
+const kKey = `${kUsername}:${kAccountObjectId}`;
+const kUserObjectId = "UserId0001";
+const kOtherAccountObjectId = "OtherSecret55";
+const kOtherUsername = "sam@example.com";
+const kOtherKey = `${kOtherUsername}:${kOtherAccountObjectId}`;
+const kParseAccounts: Record<string, ParseAccount> = {
+  [kAccountObjectId]: {
+    username: kUsername,
+    userId: kUserObjectId,
+    referrerTag: "pat-partner",
+  },
+  [kOtherAccountObjectId]: {
+    username: kOtherUsername,
+    userId: "UserId0002",
+    referrerTag: "sam-partner",
+  },
+};
+
+interface ParseAccount {
+  username: string;
+  userId: string;
+  referrerTag?: string;
+  embargoDays?: number;
+}
+
+// One account's copy of `page`, streamed through the worker in one chunk.
+const personalize = (
+  page: string,
+  account: { key: string; referrerTag: string | null }
+): Promise<string> =>
+  new Response(
+    personalizeStream(new Response(page).body!, kNonce, account)
+  ).text();
+
+// The nonce of the fake function's pages, and their placeholders.
+const kNonce = "0123456789abcdef";
+const ph = (start: PlaceholderStart, name: PlaceholderName) =>
+  placeholder(start, name, kNonce);
+
+// Book text that looks like placeholders but lacks the page's nonce.
+const kLookalikes = `<summary>{?ACCOUNT} {&amp;REF:0000000000000000}</summary>`;
+
+// A page as the function writes it for the worker: placeholders where the
+// account's parameters go.
+const kPage =
+  `<feed><link rel="self" href="https://api.bloomlibrary.org/v1/opds?lang=fr${ph("&", "ACCOUNT")}"/>` +
+  `<link rel="up" href="https://api.bloomlibrary.org/v1/opds${ph("?", "ACCOUNT")}"/>` +
+  kLookalikes +
+  `<link rel="book" href="https://bloomlibrary.org/book/x${ph("?", "REF")}"/>` +
+  `<link rel="file" href="https://api.bloomlibrary.org/v1/fs/harvest/x/a.epub?v=1${ph("&", "REF")}"/></feed>`;
+const xmlPage = () =>
+  new Response(kPage, {
+    headers: { "content-type": "application/xml", [kNonceHeader]: kNonce },
+  });
+
+// A rate-limit binding in memory with the limit wrangler.toml gives it.
+class FakeRateLimiter {
+  counts = new Map<string, number>();
+  keys: string[] = [];
+  limit({ key }: { key: string }): Promise<{ success: boolean }> {
+    this.keys.push(key);
+    const count = (this.counts.get(key) ?? 0) + 1;
+    this.counts.set(key, count);
+    return Promise.resolve({ success: count <= RATE_LIMIT_PER_MINUTE });
+  }
+}
+
+// The Workers Cache API in memory: caches.open(name) gives a cache that
+// keeps responses by URL, or, with failPuts, keeps nothing.
+class FakeCaches {
+  opened: string[] = [];
+  failPuts = false;
+  entries = new Map<string, { body: string; headers: Headers }>();
+  open(name: string) {
+    this.opened.push(name);
+    return Promise.resolve({
+      match: (key: string) => {
+        const entry = this.entries.get(key);
+        return Promise.resolve(
+          entry ? new Response(entry.body, { headers: entry.headers }) : undefined
+        );
+      },
+      put: async (key: string, response: Response) => {
+        if (this.failPuts) throw new Error("cache put failed");
+        this.entries.set(key, {
+          body: await response.text(),
+          headers: response.headers,
+        });
+      },
+    });
+  }
+}
+
+interface OpdsRun {
+  kv: FakeKv;
+  limiter: FakeRateLimiter;
+  caches: FakeCaches;
+  // Every request the function got.
+  fnRequests: Request[];
+  // Every Parse request, by path: "/login" or "/classes/apiAccount".
+  parseCalls: { path: string; url: string; init: RequestInit }[];
+  // What the worker sent to console.log and to console.error.
+  logs: string[];
+  errors: string[];
+  get: (path: string, init?: RequestInit) => Promise<Response>;
+}
+
+interface ParseBehavior {
+  // The apiAccounts Parse holds, by objectId.
+  accounts?: Record<string, ParseAccount>;
+  // A status for every apiAccount query to fail with.
+  queryFails?: number;
+}
+
+// The apiAccount `objectId` with its user, as Parse gives it.
+function parseAccount(accounts: Record<string, ParseAccount>, objectId: string) {
+  const account = accounts[objectId];
+  return (
+    account && {
+      objectId,
+      referrerTag: account.referrerTag,
+      embargoDays: account.embargoDays,
+      user: { objectId: account.userId, username: account.username },
+    }
+  );
+}
+
+// What the function itself answers to `key`: the worker has its own copy of
+// the function's statuses and texts (opds.js), which these tests hold to the
+// original.
+const functionsAnswer = (key: string) =>
+  getApiAccount(key, {
+    getApiAccount: (objectId: string) =>
+      Promise.resolve(parseAccount(kParseAccounts, objectId) as ApiAccount),
+  });
+
+// Runs `fn` against the worker routing opds to a fake function (which
+// answers `fnResponse()`) and a fake Parse holding `parse.accounts`, with a
+// fresh KV, rate limiter and Cache API.
+async function withOpds(
+  fn: (run: OpdsRun) => Promise<void>,
+  parse: ParseBehavior = {},
+  fnResponse: () => Response = xmlPage
+) {
+  const accounts = parse.accounts ?? kParseAccounts;
+  forgetParseSessions();
+  const originalCaches = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  const limiter = new FakeRateLimiter();
+  const caches = new FakeCaches();
+  const fnRequests: Request[] = [];
+  const parseCalls: OpdsRun["parseCalls"] = [];
+  const answer = (
+    input: string | URL | Request,
+    url: string,
+    init: RequestInit
+  ) => {
+    if (input instanceof Request && new URL(url).hostname === kSupabaseHost) {
+      fnRequests.push(input);
+      return fnResponse();
+    }
+    if (!url.startsWith(PARSE_SERVERS.prod.url)) {
+      throw new Error("Test made an unexpected request to " + url);
+    }
+    const path = new URL(url).pathname.replace("/parse", "");
+    parseCalls.push({ path, url, init });
+    if (path === "/login") {
+      return Response.json({ sessionToken: "session-token" });
+    }
+    if (parse.queryFails) {
+      return new Response("down", { status: parse.queryFails });
+    }
+    const where = JSON.parse(new URL(url).searchParams.get("where")!);
+    const account = parseAccount(accounts, where.objectId.$eq);
+    return Response.json({ results: account ? [account] : [] });
+  };
+  Object.defineProperty(globalThis, "caches", {
+    value: caches,
+    configurable: true,
+    writable: true,
+  });
+  try {
+    await withWorker(
+      answer,
+      {
+        SUPABASE_FUNCTIONS: ["opds"],
+        OPDS_RATE_LIMITER: limiter,
+        BLOOM_PARSE_CATALOG_SERVICE_PASSWORD: kCatalogPassword,
+      },
+      ({ kv, logs, errors, get }) =>
+        fn({ kv, limiter, caches, fnRequests, parseCalls, logs, errors, get })
+    );
+  } finally {
+    if (originalCaches) {
+      Object.defineProperty(globalThis, "caches", originalCaches);
+    }
+  }
+}
+
+const apiAccountQueries = (run: OpdsRun) =>
+  run.parseCalls.filter((c) => c.path === "/classes/apiAccount");
+const basicAuth = (credentials: string) => ({
+  headers: { authorization: `Basic ${btoa(credentials)}` },
+});
+
+// Asserts that nothing the worker stored, cached, sent the function or
+// logged holds the secret half of a key.
+function assertKeyNotKept(
+  run: OpdsRun,
+  secrets = [kAccountObjectId, kOtherAccountObjectId]
+) {
+  for (const secret of secrets) {
+    for (const put of run.kv.puts) {
+      assert(!put.key.includes(secret), "the key is in a KV key");
+      assert(!put.value.includes(secret), "the key is in a KV value");
+    }
+    for (const [key, entry] of run.caches.entries) {
+      assert(!key.includes(secret), "the key is in a feed cache key");
+      assert(!entry.body.includes(secret), "the key is in a cached page");
+    }
+    for (const key of run.limiter.keys) {
+      assert(!key.includes(secret), "the key is in a rate-limit key");
+    }
+    for (const request of run.fnRequests) {
+      assert(!request.url.includes(secret), "the function got the key");
+      for (const value of request.headers.values()) {
+        assert(!value.includes(secret), "the function got the key in a header");
+      }
+    }
+    for (const line of [...run.logs, ...run.errors]) {
+      assert(!line.includes(secret), `the key is in a log line: ${line}`);
+    }
+  }
+}
+
+// Supabase answers a GET with the feed as text/plain, under the page sandbox
+// (see asOpdsFeed); the function's own type and the nonce header come through.
+const supabaseFeed = () => {
+  const response = supabaseTextPlain(kPage, 200)();
+  response.headers.set(kNonceHeader, kNonce);
+  return response;
+};
+
+Deno.test({
+  name: "worker opds - serves a feed as XML, without the page sandbox, from the function and from the cache",
+  fn: async () => {
+    await withOpds(
+      async (run) => {
+        for (const expected of ["miss", "hit"]) {
+          const response = await run.get(`/v1/opds?lang=fr&key=${kKey}`);
+          assertEquals(response.status, 200);
+          assertEquals(response.headers.get("x-bloom-opds-cache"), expected);
+          assertEquals(
+            response.headers.get("content-type"),
+            "application/xml; charset=utf-8",
+            expected
+          );
+          assertEquals(response.headers.get("content-security-policy"), null);
+          assertStringIncludes(await response.text(), "<feed>");
+        }
+      },
+      {},
+      supabaseFeed
+    );
+  },
+});
+
+Deno.test({
+  name: "worker opds - leaves error messages as plain text, the worker's and the function's",
+  fn: async () => {
+    await withOpds(async (run) => {
+      const response = await run.get("/v1/opds?key=foo");
+      assertEquals(response.status, 403);
+      assertEquals(response.headers.get("content-type"), "text/plain; charset=utf-8");
+    });
+    await withOpds(
+      async (run) => {
+        const response = await run.get(`/v1/opds?lang=fr&key=${kKey}`);
+        assertEquals(response.status, 500);
+        assertEquals(response.headers.get("content-type"), "text/plain");
+      },
+      {},
+      supabaseTextPlain("Parse query failed", 500)
+    );
+  },
+});
+
+Deno.test({
+  name: "worker opds - a valid ?key= gets the page made for its account",
+  fn: async () => {
+    await withOpds(async (run) => {
+      const response = await run.get(`/v1/opds?lang=fr&key=${kKey}`);
+      assertEquals(response.status, 200);
+      assertEquals(response.headers.get("content-type"), "application/xml; charset=utf-8");
+      const body = await response.text();
+      const key = encodeURIComponent(kKey);
+      assertStringIncludes(body, `/v1/opds?lang=fr&amp;key=${key}&amp;ref=pat-partner"`);
+      assertStringIncludes(body, `/v1/opds?key=${key}&amp;ref=pat-partner"`);
+      assertStringIncludes(body, `/book/x?ref=pat-partner"`);
+      assertStringIncludes(body, `a.epub?v=1&amp;ref=pat-partner"`);
+      assert(!body.includes(kNonce), "a placeholder is left");
+      assertStringIncludes(body, kLookalikes);
+      // The function was asked for the page without the key, as the worker,
+      // with the account's embargo.
+      assertEquals(run.fnRequests.length, 1);
+      const fnRequest = run.fnRequests[0];
+      assertEquals(fnRequest.url, `https://${kSupabaseHost}/functions/v1/opds?lang=fr`);
+      assertEquals(
+        fnRequest.headers.get("x-bloom-public-url"),
+        "https://api.bloomlibrary.org/v1/opds?lang=fr"
+      );
+      assertEquals(fnRequest.headers.get("x-bloom-worker-secret"), kWorkerSecret);
+      assertEquals(fnRequest.headers.get(kEmbargoDaysHeader), "default");
+      // Parse was asked as the catalog service, for the key's objectId.
+      const [login, query] = run.parseCalls;
+      assertEquals(login.path, "/login");
+      assertEquals(JSON.parse(login.init.body as string), {
+        username: "catalog-service",
+        password: kCatalogPassword,
+      });
+      assertEquals(new Headers(login.init.headers).get("x-parse-application-id"), PARSE_SERVERS.prod.appId);
+      assertEquals(JSON.parse(new URL(query.url).searchParams.get("where")!), {
+        objectId: { $eq: kAccountObjectId },
+      });
+      // The limit counts the account by its user's id, never by the key.
+      assertEquals(run.limiter.keys, [`prod:${kUserObjectId}`]);
+      assertKeyNotKept(run);
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - a valid key sent only as Basic credentials is refused like no key: 401, no challenge",
+  fn: async () => {
+    const expected = await functionsAnswer("");
+    await withOpds(async (run) => {
+      const response = await run.get("/v1/opds?lang=fr", basicAuth(kKey));
+      assertEquals(response.status, 401);
+      assertEquals(response.headers.get("www-authenticate"), null);
+      assertEquals(await response.text(), expected.errorMessage);
+      assertEquals(run.parseCalls.length, 0);
+      assertEquals(run.fnRequests.length, 0);
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - an Authorization header beside a valid ?key= is ignored and never reaches the function",
+  fn: async () => {
+    await withOpds(async (run) => {
+      const response = await run.get(`/v1/opds?lang=fr&key=${kKey}`, basicAuth(kOtherKey));
+      assertEquals(response.status, 200);
+      assertStringIncludes(await response.text(), "ref=pat-partner");
+      assertEquals(run.limiter.keys, [`prod:${kUserObjectId}`]);
+      assertEquals(run.fnRequests.length, 1);
+      assertEquals(run.fnRequests[0].headers.get("authorization"), null);
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - an account without a referrer tag gets links with no ref",
+  fn: async () => {
+    await withOpds(
+      async (run) => {
+        const body = await (await run.get(`/v1/opds?lang=fr&key=${kKey}`)).text();
+        const key = encodeURIComponent(kKey);
+        assertStringIncludes(body, `/v1/opds?lang=fr&amp;key=${key}"`);
+        assertStringIncludes(body, `/v1/opds?key=${key}"`);
+        assertStringIncludes(body, `/book/x"`);
+        assertStringIncludes(body, `a.epub?v=1"`);
+      },
+      { accounts: { [kAccountObjectId]: { username: kUsername, userId: kUserObjectId } } }
+    );
+  },
+});
+
+Deno.test({
+  name: "worker opds - personalizing encodes the key and tag, and leaves the rest of the page alone",
+  fn: async () => {
+    const page = `<a href="x?q=1${ph("&", "ACCOUNT")}"/><b href="y${ph("?", "REF")}"/>{other}`;
+    assertEquals(
+      await personalize(page, { key: "a b@c.d:e&f", referrerTag: "t/1" }),
+      `<a href="x?q=1&amp;key=a%20b%40c.d%3Ae%26f&amp;ref=t%2F1"/><b href="y?ref=t%2F1"/>{other}`
+    );
+    assertEquals(
+      await personalize(page, { key: "k", referrerTag: null }),
+      `<a href="x?q=1&amp;key=k"/><b href="y"/>{other}`
+    );
+  },
+});
+
+Deno.test({
+  name: "worker opds - the worker's placeholders are the function's",
+  fn: async () => {
+    const page = [ph("?", "ACCOUNT"), ph("&", "ACCOUNT"), ph("?", "REF"), ph("&", "REF")].join("|");
+    assertEquals(await personalize(page, { key: "k", referrerTag: "r" }), "?key=k&amp;ref=r|&amp;key=k&amp;ref=r|?ref=r|&amp;ref=r");
+  },
+});
+
+Deno.test({
+  name: "worker opds - without a key: the function's 401, and neither Parse nor the function is asked",
+  fn: async () => {
+    for (const path of ["/v1/opds?lang=fr", "/v1/opds?lang=fr&key=%20"]) {
+      await withOpds(async (run) => {
+        const response = await run.get(path);
+        const expected = await functionsAnswer("");
+        assertEquals(response.status, expected.resultCode, path);
+        assertEquals(response.status, 401, path);
+        assertEquals(response.headers.get("www-authenticate"), null, path);
+        assertEquals(await response.text(), expected.errorMessage);
+        assertEquals(run.fnRequests.length, 0);
+        assertEquals(run.parseCalls.length, 0);
+        assertEquals(run.caches.opened, []);
+      });
+    }
+  },
+});
+
+// Paths that Azure takes for /v1/opds.
+const kOpdsSpellings = [
+  "/v1/OPDS",
+  "/v1/Opds/",
+  "/V1/opds",
+  "/v1/opds/",
+  "/v1//opds",
+  "//v1/opds",
+  "/v1/%6Fpds",
+  "/v%31/opds",
+  "/v1%2Fopds",
+  "/v1%5Copds",
+  "/v1/opds%2F",
+  "/v1/x/..%2Fopds",
+  "/v1/%zz/..%2Fopds",
+];
+
+Deno.test({
+  name: "worker opds - no spelling of the path skips the key check, whatever the Authorization header",
+  fn: async () => {
+    await withOpds(async (run) => {
+      // An unexpected request, to Azure for one, fails the test.
+      for (const path of kOpdsSpellings) {
+        assertEquals((await run.get(`${path}?lang=fr`)).status, 401, path);
+        for (const init of [
+          { headers: { authorization: "Bearer made-up" } },
+          { headers: { authorization: "x" } },
+          basicAuth(kKey),
+        ]) {
+          const response = await run.get(`${path}?lang=fr`, init);
+          assertEquals(response.status, 401, `${path} with ${init.headers.authorization}`);
+        }
+        const wrongKey = await run.get(`${path}?lang=fr&key=${kUsername}:Unknown99`);
+        assertEquals(wrongKey.status, 403, path);
+      }
+      assertEquals(run.fnRequests.length, 0);
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - every spelling of the path gets the same page, from one cached copy",
+  fn: async () => {
+    await withOpds(async (run) => {
+      const expected = await (await run.get(`/v1/OPDS/?lang=fr&key=${kKey}`)).text();
+      for (const path of ["/v1/opds", ...kOpdsSpellings]) {
+        const response = await run.get(`${path}?lang=fr&key=${kKey}`);
+        assertEquals(response.headers.get("x-bloom-opds-cache"), "hit", path);
+        assertEquals(await response.text(), expected, path);
+      }
+      assertEquals(run.fnRequests.length, 1);
+      // The function writes the page's links from the URL the worker gives it.
+      const [request] = run.fnRequests;
+      assertEquals(new URL(request.url).pathname, "/functions/v1/opds");
+      assertEquals(
+        request.headers.get("x-bloom-public-url"),
+        "https://api.bloomlibrary.org/v1/opds?lang=fr"
+      );
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - paths that only resemble /v1/opds are left to Azure",
+  fn: async () => {
+    const paths = ["/v1/opdsx", "/v1/opds.", "/v1/opds%20", "/v1/%256Fpds", "/v2/opds", "/v1/opds%3Fx", "/v1/x/opds"];
+    await withGateway(
+      () => new Response("azure"),
+      async (run) => {
+        for (const path of paths) {
+          assertEquals(await (await run.get(path)).text(), "azure", path);
+        }
+        assertEquals(
+          run.calls.map((call) => call.url),
+          paths.map((path) => `https://azure.example.net${path}`)
+        );
+      },
+      { ORIGIN_HOST: "azure.example.net" }
+    );
+  },
+});
+
+Deno.test({
+  name: "worker opds - bad keys get the function's 403 and never reach the function or the cache",
+  fn: async () => {
+    const cases: { name: string; key: string; asksParse: boolean }[] = [
+      {
+        name: "not of the form user:id",
+        key: "no-colon-here",
+        asksParse: false,
+      },
+      {
+        name: "unknown account",
+        key: `${kUsername}:Unknown99`,
+        asksParse: true,
+      },
+      {
+        name: "another user's account",
+        key: `someone@example.com:${kAccountObjectId}`,
+        asksParse: true,
+      },
+    ];
+    for (const c of cases) {
+      await withOpds(async (run) => {
+        // A page for this URL is already cached; a bad key still gets none of it.
+        await (await run.get(`/v1/opds?lang=fr&key=${kOtherKey}`)).text();
+        const response = await run.get(`/v1/opds?lang=fr&key=${encodeURIComponent(c.key)}`);
+        assertEquals(response.status, 403, c.name);
+        const expected = await functionsAnswer(c.key);
+        assertEquals(expected.resultCode, 403, c.name);
+        assertEquals(await response.text(), expected.errorMessage, c.name);
+        assertEquals(run.fnRequests.length, 1, c.name);
+        assertEquals(apiAccountQueries(run).length, c.asksParse ? 2 : 1, c.name);
+        assertEquals(run.limiter.keys.length, 1, c.name);
+      });
+    }
+  },
+});
+
+Deno.test({
+  name: "worker opds - an unknown src= gets a 400 before any key check, and so does src=unit-test",
+  fn: async () => {
+    // The unit-test server's application id is a secret the worker doesn't
+    // hold (parse.js), so the worker can't check a unit-test key.
+    for (const src of ["staging", "unit-test"]) {
+      await withOpds(async (run) => {
+        const response = await run.get(`/v1/opds?src=${src}&key=${kKey}`);
+        assertEquals(response.status, 400, src);
+        assertEquals(await response.text(), "src must be one of prod, dev");
+        assertEquals(run.parseCalls.length, 0);
+        assertEquals(run.fnRequests.length, 0);
+      });
+    }
+  },
+});
+
+Deno.test({
+  name: "worker opds - a bad page= gets the function's 400 before any key check",
+  fn: async () => {
+    for (const page of ["0", "abc", "", "1.5"]) {
+      await withOpds(async (run) => {
+        const response = await run.get(`/v1/opds?lang=fr&page=${page}`);
+        assertEquals(response.status, 400, page);
+        assertEquals(
+          { error: await response.text() },
+          readCatalogParams(new URLSearchParams({ page }))
+        );
+        assertEquals(run.parseCalls.length, 0);
+        assertEquals(run.fnRequests.length, 0);
+      });
+    }
+  },
+});
+
+Deno.test({
+  name: "worker opds - a page streams through: placeholders split across chunks are filled all the same",
+  fn: async () => {
+    const account = { key: "pat@example.com:Ab1", referrerTag: "t" };
+    const page = `<a href="x${ph("?", "ACCOUNT")}"/>{not}é<b href="y?q=1${ph("&", "REF")}"/>${ph("&", "ACCOUNT")}{${ph("?", "REF")}{&ACC`;
+    const expected =
+      `<a href="x?key=pat%40example.com%3AAb1&amp;ref=t"/>{not}é` +
+      `<b href="y?q=1&amp;ref=t"/>&amp;key=pat%40example.com%3AAb1&amp;ref=t{?ref=t{&ACC`;
+    const bytes = new TextEncoder().encode(page);
+    for (let cut = 0; cut <= bytes.length; cut++) {
+      for (const size of [1, 3]) {
+        // The page in chunks: one cut anywhere (even inside the "é"), then
+        // pieces of `size` bytes.
+        const chunks = [bytes.slice(0, cut)];
+        for (let i = cut; i < bytes.length; i += size) {
+          chunks.push(bytes.slice(i, i + size));
+        }
+        const stream = new ReadableStream({
+          start(controller) {
+            chunks.forEach((c) => controller.enqueue(c));
+            controller.close();
+          },
+        });
+        const text = await new Response(personalizeStream(stream, kNonce, account)).text();
+        assertEquals(text, expected, `cut ${cut}, size ${size}`);
+      }
+    }
+  },
+});
+
+Deno.test({
+  name: "worker opds - an answer about a key is kept in KV for 5 minutes: two requests, one Parse lookup",
+  fn: async () => {
+    for (const key of [kKey, `${kUsername}:Unknown99`]) {
+      await withOpds(async (run) => {
+        const first = await run.get(`/v1/opds?lang=fr&key=${key}`);
+        const second = await run.get(`/v1/opds?lang=en&key=${key}`);
+        assertEquals(first.status, second.status);
+        assertEquals(apiAccountQueries(run).length, 1, key);
+        assertEquals(run.kv.puts.length, 1);
+        // The gateway's entries are in the same namespace.
+        assert(/^opds-key:[0-9a-f]{64}$/.test(run.kv.puts[0].key), run.kv.puts[0].key);
+        assertEquals(
+          (run.kv.puts[0].options as { expirationTtl: number }).expirationTtl,
+          KEY_CACHE_SECONDS
+        );
+        assertKeyNotKept(run, [key.split(":")[1]]);
+      });
+    }
+  },
+});
+
+Deno.test({
+  name: "worker opds - when KV fails, every request still gets its key checked with Parse",
+  fn: async () => {
+    await withOpds(async (run) => {
+      run.kv.failReads = true;
+      run.kv.failWrites = true;
+      for (let i = 0; i < 2; i++) {
+        const response = await run.get(`/v1/opds?lang=fr&key=${kKey}`);
+        assertEquals(response.status, 200);
+      }
+      assertEquals(apiAccountQueries(run).length, 2);
+      assert(run.errors.some((line) => line.includes("KV read failed")));
+      assertKeyNotKept(run);
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - one Parse login serves lookups of different keys",
+  fn: async () => {
+    await withOpds(async (run) => {
+      await run.get(`/v1/opds?key=${kKey}`);
+      await run.get(`/v1/opds?key=${kUsername}:Unknown99`);
+      assertEquals(run.parseCalls.filter((c) => c.path === "/login").length, 1);
+      assertEquals(apiAccountQueries(run).length, 2);
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - when Parse fails: 503, nothing kept in KV, and the key not logged",
+  fn: async () => {
+    await withOpds(
+      async (run) => {
+        const response = await run.get(`/v1/opds?key=${kKey}`);
+        assertEquals(response.status, 503);
+        assert((await response.text()).startsWith("Our apologies"));
+        assertEquals(run.fnRequests.length, 0);
+        assertEquals(run.kv.puts.length, 0);
+        assert(run.errors.some((line) => line.includes(kAccountObjectId.slice(-4))));
+        assertKeyNotKept(run);
+        // Not kept, so the next request asks Parse again.
+        await run.get(`/v1/opds?key=${kKey}`);
+        assert(apiAccountQueries(run).length > 1);
+      },
+      { queryFails: 500 }
+    );
+  },
+});
+
+Deno.test({
+  name: "worker opds - two accounts asking for one page: one function call, each gets only its own key and ref",
+  fn: async () => {
+    await withOpds(async (run) => {
+      const first = await run.get(`/v1/opds?lang=fr&page=2&key=${kKey}`);
+      const second = await run.get(`/v1/opds?page=2&lang=fr&key=${kOtherKey}&ref=spoofed`);
+      assertEquals(first.headers.get("x-bloom-opds-cache"), "miss");
+      assertEquals(second.headers.get("x-bloom-opds-cache"), "hit");
+      assertEquals(run.fnRequests.length, 1);
+      const firstBody = await first.text();
+      const secondBody = await second.text();
+      assertStringIncludes(secondBody, `key=${encodeURIComponent(kOtherKey)}`);
+      assertStringIncludes(secondBody, "ref=sam-partner");
+      for (const other of [kAccountObjectId, kUsername, "pat-partner", "spoofed"]) {
+        assert(!secondBody.includes(encodeURIComponent(other)), `found ${other}`);
+        assert(!secondBody.includes(other), `found ${other}`);
+      }
+      for (const other of [kOtherAccountObjectId, kOtherUsername, "sam-partner"]) {
+        assert(!firstBody.includes(encodeURIComponent(other)), `found ${other}`);
+      }
+      // One entry, under the page's URL and embargo, holding the function's
+      // page as it wrote it, kept for an hour.
+      assertEquals(new Set(run.caches.opened), new Set([FEED_CACHE_NAME]));
+      assertEquals([...run.caches.entries.keys()], [
+        "https://api.bloomlibrary.org/v1/opds?lang=fr&page=2&embargo-days=default",
+      ]);
+      const [entry] = run.caches.entries.values();
+      assertEquals(entry.body, kPage);
+      assertEquals(entry.headers.get("cache-control"), `public, max-age=${FEED_CACHE_SECONDS}`);
+      // The copy that carries a key may not be kept by anyone else.
+      assertEquals(second.headers.get("cache-control"), "private, no-cache");
+      assertKeyNotKept(run);
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - the key is never part of the cache key: requests that differ in key and unknown parameters share it",
+  fn: async () => {
+    assertEquals(
+      feedSearch(`https://api.bloomlibrary.org/v1/opds?key=${kKey}&ref=x&utm=1&page=3&lang=fr`),
+      "?lang=fr&page=3"
+    );
+    await withOpds(async (run) => {
+      await (await run.get(`/v1/opds?lang=fr&key=${kKey}`)).text();
+      await (await run.get(`/v1/opds?lang=fr&cachebuster=9&key=${kOtherKey}`)).text();
+      assertEquals(run.fnRequests.length, 1);
+      assertEquals(run.caches.entries.size, 1);
+      assertKeyNotKept(run);
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - accounts with different embargoes get different pages",
+  fn: async () => {
+    await withOpds(
+      async (run) => {
+        await (await run.get(`/v1/opds?lang=fr&key=${kKey}`)).text();
+        await (await run.get(`/v1/opds?lang=fr&key=${kOtherKey}`)).text();
+        assertEquals(run.fnRequests.length, 2);
+        assertEquals(
+          run.fnRequests.map((r) => r.headers.get(kEmbargoDaysHeader)),
+          ["default", "0"]
+        );
+      },
+      {
+        accounts: {
+          [kAccountObjectId]: kParseAccounts[kAccountObjectId],
+          [kOtherAccountObjectId]: { ...kParseAccounts[kOtherAccountObjectId], embargoDays: 0 },
+        },
+      }
+    );
+  },
+});
+
+Deno.test({
+  name: "worker opds - a failed answer from the function is passed on and not cached",
+  fn: async () => {
+    let status = 500;
+    await withOpds(
+      async (run) => {
+        const failed = await run.get(`/v1/opds?lang=fr&key=${kKey}`);
+        assertEquals(failed.status, 500);
+        assertEquals(await failed.text(), "Error: Parse is down");
+        assertEquals(run.caches.entries.size, 0);
+        status = 200;
+        const retried = await run.get(`/v1/opds?lang=fr&key=${kKey}`);
+        assertEquals(retried.status, 200);
+        assertEquals(run.fnRequests.length, 2);
+      },
+      {},
+      () =>
+        status === 200
+          ? xmlPage()
+          : new Response("Error: Parse is down", { status })
+    );
+  },
+});
+
+Deno.test({
+  name: "worker opds - an account's 31st feed page in a minute gets a 429 with Retry-After, cached or not",
+  fn: async () => {
+    await withOpds(async (run) => {
+      for (let i = 1; i <= 30; i++) {
+        // Pages 1 and 2 over and over: most come from the cache, and still count.
+        const response = await run.get(`/v1/opds?lang=fr&page=${(i % 2) + 1}&key=${kKey}`);
+        assertEquals(response.status, 200, `request ${i}`);
+        await response.body?.cancel();
+      }
+      assertEquals(run.fnRequests.length, 2);
+      const response = await run.get(`/v1/opds?lang=fr&page=1&key=${kKey}`);
+      assertEquals(response.status, 429);
+      assertEquals(response.headers.get("retry-after"), "60");
+      assertEquals(run.fnRequests.length, 2);
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - the limit is per account: another account is not held back",
+  fn: async () => {
+    await withOpds(async (run) => {
+      run.limiter.counts.set(`prod:${kUserObjectId}`, RATE_LIMIT_PER_MINUTE);
+      assertEquals((await run.get(`/v1/opds?key=${kKey}`)).status, 429);
+      const response = await run.get(`/v1/opds?key=${kOtherKey}`);
+      assertEquals(response.status, 200);
+      await response.body?.cancel();
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - when the cache keeps nothing, the page still comes from the function",
+  fn: async () => {
+    await withOpds(async (run) => {
+      run.caches.failPuts = true;
+      const response = await run.get(`/v1/opds?lang=fr&key=${kKey}`);
+      assertEquals(response.status, 200);
+      assertStringIncludes(await response.text(), "ref=pat-partner");
+      assertEquals(run.caches.entries.size, 0);
+      assert(run.errors.some((line) => line.includes("OPDS feed cache write failed")));
+    });
+  },
+});
+
+Deno.test({
+  name: "worker opds - a page without a placeholder nonce is passed on as it is and not cached",
+  fn: async () => {
+    const anonymousPage = "<feed>anonymous</feed>";
+    await withOpds(
+      async (run) => {
+        const response = await run.get(`/v1/opds?lang=fr&key=${kKey}`);
+        assertEquals(response.status, 200);
+        assertEquals(await response.text(), anonymousPage);
+        assertEquals(run.caches.entries.size, 0);
+      },
+      {},
+      () => new Response(anonymousPage, { headers: { "content-type": "application/xml" } })
+    );
   },
 });
