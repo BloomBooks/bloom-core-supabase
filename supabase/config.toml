@@ -382,3 +382,6 @@ verify_jwt = false
 
 [functions.opds]
 verify_jwt = false
+
+[functions.reviewComments]
+verify_jwt = false

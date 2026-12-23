@@ -13,6 +13,8 @@ import { getCorsHeaders, isFromWorker } from "./utils.ts";
 export const kFunctionsOpenToOthers: Record<string, string> = {
   contentfulToCrowdin:
     "a scheduled GitHub workflow calls it directly, with x-bloom-cron-secret",
+  reviewComments:
+    "the routing worker has no route to it yet, so bloom-player calls it directly; it does nothing without a Bloom Library login",
 };
 
 // Wraps a function's handler so that it only gets requests from the routing
