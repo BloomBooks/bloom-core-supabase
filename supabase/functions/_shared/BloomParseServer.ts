@@ -344,11 +344,6 @@ export default class BloomParseServer {
     return data?.results?.length > 0;
   }
 
-  public static isValidDatabaseId(databaseId: string): boolean {
-    // Check that it's a valid database ID; 10-character alphanumeric string
-    return /^[0-9a-z]{10}$/i.test(databaseId);
-  }
-
   public async getLanguages() {
     const url = new URL(this.getParseTableUrl("language"));
     url.searchParams.append("limit", "10000");

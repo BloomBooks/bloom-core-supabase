@@ -3,7 +3,7 @@ import { Environment } from "../_shared/utils.ts";
 
 // Reads and writes the review_comments table, whose migration describes it.
 
-export type Author = { name: string; email: string };
+export type Author = { id: string; name: string; email: string };
 
 // What someone wrote: the text, and perhaps a JPEG of the page with their highlighting on it.
 export type Content = { body: string; screenshot: Uint8Array | null };
@@ -43,17 +43,17 @@ export type Thread = {
 };
 
 const kCommentColumns =
-  "id,body,has_screenshot,author_name,author_email,author_is_bot,created_at,edited_at";
+  "id,body,has_screenshot,author_name,author_id,author_is_bot,created_at,edited_at";
 const kThreadColumns =
   `${kCommentColumns},page_id,page_number,book_uploaded_at,page_html_sha256,language_tag,` +
-  `claimed_by_name,claimed_at,resolved_by_name,resolved_at,` +
+  `active_claim_by,resolved_by_name,resolved_at,` +
   `replies:review_comments!parent_id(${kCommentColumns})`;
 
-// `viewerEmail` is the person asking.
+// `viewerId` is the Parse objectId of the person asking.
 export async function getThreads(
   environment: Environment,
   bookId: string,
-  viewerEmail: string,
+  viewerId: string,
   threadId?: string
 ): Promise<Thread[]> {
   const rows = await request("GET", {
@@ -65,16 +65,16 @@ export async function getThreads(
     "replies.order": "created_at",
     ...(threadId ? { id: `eq.${threadId}` } : {}),
   });
-  return rows.map((row) => toThread(row, viewerEmail));
+  return rows.map((row) => toThread(row, viewerId));
 }
 
 export async function getThread(
   environment: Environment,
   bookId: string,
-  viewerEmail: string,
+  viewerId: string,
   threadId: string
 ): Promise<Thread | undefined> {
-  return (await getThreads(environment, bookId, viewerEmail, threadId))[0];
+  return (await getThreads(environment, bookId, viewerId, threadId))[0];
 }
 
 // Returns the id of the new thread.
@@ -85,7 +85,7 @@ export async function startThread(
   content: Content,
   author: Author
 ): Promise<string> {
-  const [row] = await request("POST", { select: "id" }, {
+  const [row] = await request("POST", {}, {
     parse_environment: environment,
     book_id: book.objectId,
     book_uploaded_at: book.lastUploaded?.iso ?? null,
@@ -108,7 +108,7 @@ export async function addReply(
   content: Content,
   author: Author
 ): Promise<void> {
-  await request("POST", { select: "id" }, {
+  await request("POST", {}, {
     parent_id: threadId,
     ...commentRow(content, author),
   });
@@ -118,14 +118,14 @@ export async function editComment(
   commentId: string,
   body: string
 ): Promise<void> {
-  await request("PATCH", { select: "id", id: `eq.${commentId}` }, {
+  await request("PATCH", { id: `eq.${commentId}` }, {
     body,
     edited_at: new Date().toISOString(),
   });
 }
 
 export async function deleteComment(commentId: string): Promise<void> {
-  await request("DELETE", { select: "id", id: `eq.${commentId}` });
+  await request("DELETE", { id: `eq.${commentId}` });
 }
 
 // Resolves the thread in this person's name, or reopens it when the name is null.
@@ -133,7 +133,7 @@ export async function setResolved(
   threadId: string,
   byName: string | null
 ): Promise<void> {
-  await request("PATCH", { select: "id", id: `eq.${threadId}` }, {
+  await request("PATCH", { id: `eq.${threadId}` }, {
     resolved_by_name: byName,
     resolved_at: byName === null ? null : new Date().toISOString(),
   });
@@ -149,17 +149,22 @@ export async function getScreenshot(
   return row?.screenshot ? fromPostgresHex(row.screenshot) : undefined;
 }
 
-// Postgres writes bytes as \x followed by two hex digits for each.
+// Postgres writes bytes as \x followed by two hex digits for each. A screenshot can be 2 MB, so
+// these loops avoid making an array element for each byte.
 function toPostgresHex(bytes: Uint8Array): string {
   return "\\x" + toHex(bytes);
 }
 function fromPostgresHex(hex: string): Uint8Array {
-  return new Uint8Array(
-    (hex.slice(2).match(/../g) ?? []).map((pair) => parseInt(pair, 16))
-  );
+  const bytes = new Uint8Array(hex.length / 2 - 1);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.substring(2 * i + 2, 2 * i + 4), 16);
+  }
+  return bytes;
 }
 function toHex(bytes: Uint8Array): string {
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  let hex = "";
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+  return hex;
 }
 
 async function sha256Hex(text: string): Promise<string> {
@@ -171,27 +176,27 @@ function commentRow({ body, screenshot }: Content, author: Author) {
   return {
     body,
     screenshot: screenshot && toPostgresHex(screenshot),
+    author_id: author.id,
     author_name: author.name,
     author_email: author.email,
     author_is_bot: false,
   };
 }
 
-function toComment(row: any, viewerEmail: string): Comment {
+function toComment(row: any, viewerId: string): Comment {
   return {
     id: row.id,
     body: row.body,
     hasScreenshot: row.has_screenshot,
-    // The email itself stays here: other people see only the name.
     authorName: row.author_name,
     authorIsBot: row.author_is_bot,
-    isMine: !row.author_is_bot && row.author_email === viewerEmail,
+    isMine: !row.author_is_bot && row.author_id === viewerId,
     createdAt: row.created_at,
     editedAt: row.edited_at,
   };
 }
 
-function toThread(row: any, viewerEmail: string): Thread {
+function toThread(row: any, viewerId: string): Thread {
   return {
     id: row.id,
     pageId: row.page_id,
@@ -199,27 +204,15 @@ function toThread(row: any, viewerEmail: string): Thread {
     bookUploadedAt: row.book_uploaded_at,
     pageHtmlSha256: row.page_html_sha256,
     languageTag: row.language_tag,
-    claimedByName: isClaimActive(row) ? row.claimed_by_name : null,
+    claimedByName: row.active_claim_by,
     resolvedByName: row.resolved_by_name,
     resolvedAt: row.resolved_at,
-    comments: [row, ...row.replies].map((c) => toComment(c, viewerEmail)),
+    comments: [row, ...row.replies].map((c) => toComment(c, viewerId)),
   };
 }
 
-// The same rule as review_claim_is_active in the database.
-const kClaimLastsMs = 2 * 60 * 60 * 1000;
-function isClaimActive(row: any): boolean {
-  if (!row.claimed_at || row.resolved_at) return false;
-  const claimedAt = Date.parse(row.claimed_at);
-  return (
-    claimedAt > Date.now() - kClaimLastsMs &&
-    !row.replies.some(
-      (r: any) => r.author_is_bot && Date.parse(r.created_at) >= claimedAt
-    )
-  );
-}
-
-// Supabase gives every function these two variables.
+// Asks the database, which answers with the rows read or written: just their ids, unless `params`
+// selects other columns. Supabase gives every function the two variables used here.
 async function request(
   method: string,
   params: Record<string, string>,
@@ -227,7 +220,7 @@ async function request(
 ): Promise<any[]> {
   const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
   const url = `${Deno.env.get("SUPABASE_URL")}/rest/v1/review_comments?` +
-    new URLSearchParams(params);
+    new URLSearchParams({ select: "id", ...params });
   const response = await fetch(url, {
     method,
     headers: {

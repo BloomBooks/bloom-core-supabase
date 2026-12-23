@@ -3,7 +3,7 @@ import { handleReviewCommentsRequest } from "../reviewComments/handler.ts";
 
 const kBookId = "abcde12345";
 const kThreadId = "11111111-2222-3333-4444-555555555555";
-const kReplyId = "66666666-7777-8888-9999-000000000000";
+const kReplyId = "aaaaaaaa-7777-8888-9999-000000000000";
 const kJpegUrl = "data:image/jpeg;base64," +
   btoa(String.fromCharCode(0xff, 0xd8, 0xff, 1));
 const kNewThread = { pageId: "page-a", body: "Issue" };
@@ -16,9 +16,9 @@ type Options = {
   body?: unknown;
   as?: Person;
   draft?: boolean;
-  bookExists?: boolean;
   uploaders?: string[]; // one for each copy of the book on Bloom Library
   threadExists?: boolean;
+  databaseFails?: boolean;
   thread?: Record<string, unknown>; // columns that differ from an ordinary thread's
 };
 
@@ -27,7 +27,7 @@ const commentRow = (id: string, author: Person | "bot", createdAt: string) => ({
   body: "Issue",
   has_screenshot: true,
   author_name: author,
-  author_email: author === "bot" ? null : `${author}@example.com`,
+  author_id: author === "bot" ? null : author,
   author_is_bot: author === "bot",
   created_at: createdAt,
   edited_at: null,
@@ -38,7 +38,12 @@ const commentRow = (id: string, author: Person | "bot", createdAt: string) => ({
 // tokens. Returns the response and what was written.
 async function ask(
   options: Options
-): Promise<{ status: number; text: string; writes: Write[] }> {
+): Promise<{
+  status: number;
+  text: string;
+  headers: Headers;
+  writes: Write[];
+}> {
   const writes: Write[] = [];
   const threadRow = {
     ...commentRow(kThreadId, "uploader", "2026-12-22T00:00:00Z"),
@@ -47,8 +52,7 @@ async function ask(
     book_uploaded_at: null,
     page_html_sha256: null,
     language_tag: null,
-    claimed_by_name: null,
-    claimed_at: null,
+    active_claim_by: null,
     resolved_by_name: null,
     resolved_at: null,
     replies: [] as unknown[],
@@ -72,10 +76,11 @@ async function ask(
         lastUploaded: { iso: "2026-12-01T00:00:00Z" },
       }));
       return Response.json({
-        results: options.bookExists === false ? [] : books,
+        results: books,
       });
     }
     if (url.pathname.endsWith("/review_comments")) {
+      if (options.databaseFails) return new Response("down", { status: 503 });
       if (init.method !== "GET") {
         writes.push({
           method: init.method!,
@@ -108,7 +113,12 @@ async function ask(
         }
       )
     );
-    return { status: response.status, text: await response.text(), writes };
+    return {
+      status: response.status,
+      text: await response.text(),
+      headers: response.headers,
+      writes,
+    };
   } finally {
     globalThis.fetch = realFetch;
     if (previousUrl === undefined) Deno.env.delete("SUPABASE_URL");
@@ -162,27 +172,18 @@ Deno.test("reviewComments - a new thread records who wrote it and what they were
     page_id: "page-a",
     page_number: "2",
     page_html: "<div>é</div>",
-    page_html_sha256: await sha256("<div>é</div>"),
+    page_html_sha256: "60bf46d669282a07119cbb13bc3a202bcc4869002ec4e4710ffe4fd2c72a48fc",
     language_tag: "fr",
     player_size: "900x620",
     player_version: "2.23.0",
     body: "Issue",
     screenshot: "\\xffd8ff01",
+    author_id: "uploader",
     author_name: "uploader",
     author_email: "uploader@example.com",
     author_is_bot: false,
   });
 });
-
-async function sha256(text: string): Promise<string> {
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode(text)
-  );
-  return [...new Uint8Array(digest)]
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
 
 for (
   const { name, uploaders, status, bookId } of [
@@ -210,6 +211,28 @@ Deno.test("reviewComments - a page on any site may ask, in an app too", async ()
   );
   assertEquals(response.status, 204);
   assertEquals(response.headers.get("access-control-allow-origin"), "*");
+});
+
+Deno.test("reviewComments - a page can see that the server failed, but not how", async () => {
+  const { status, text, headers } = await ask({
+    as: "staff",
+    databaseFails: true,
+  });
+  assertEquals(status, 500);
+  assertEquals(text, "Something went wrong");
+  assertEquals(headers.get("access-control-allow-origin"), "*");
+});
+
+Deno.test("reviewComments - ids may be written in capital letters", async () => {
+  const path = `${kBookId}/${kThreadId}/${kReplyId}`.toUpperCase();
+  const { status, writes } = await post(
+    "staff",
+    path.replace(kBookId.toUpperCase(), kBookId) + ":edit",
+    { body: "Better words" },
+    { thread: kStaffReply }
+  );
+  assertEquals(status, 200);
+  assertEquals(writes[0].params.get("id"), `eq.${kReplyId}`);
 });
 
 Deno.test("reviewComments - emails are not given out", async () => {
@@ -271,38 +294,13 @@ for (
   });
 }
 
-const minutesAgo = (minutes: number) =>
-  new Date(Date.now() - minutes * 60_000).toISOString();
-for (
-  const { name, thread, claimedBy } of [
-    { name: "a claim shows", thread: { claimed_at: minutesAgo(5) }, claimedBy: "Worker" },
-    { name: "an old claim does not show", thread: { claimed_at: minutesAgo(121) }, claimedBy: null },
-    {
-      name: "a claim that the bot has answered does not show",
-      thread: {
-        claimed_at: minutesAgo(5),
-        replies: [commentRow(kReplyId, "bot", minutesAgo(1))],
-      },
-      claimedBy: null,
-    },
-    {
-      name: "a claim still shows when a person adds to the thread",
-      thread: {
-        claimed_at: minutesAgo(5),
-        replies: [commentRow(kReplyId, "staff", minutesAgo(1))],
-      },
-      claimedBy: "Worker",
-    },
-  ]
-) {
-  Deno.test(`reviewComments - ${name}`, async () => {
-    const { text } = await ask({
-      as: "staff",
-      thread: { claimed_by_name: "Worker", ...thread },
-    });
-    assertEquals(JSON.parse(text).threads[0].claimedByName, claimedBy);
+Deno.test("reviewComments - a thread says which worker is at work on it", async () => {
+  const { text } = await ask({
+    as: "staff",
+    thread: { active_claim_by: "Worker" },
   });
-}
+  assertEquals(JSON.parse(text).threads[0].claimedByName, "Worker");
+});
 
 for (
   const { name, status, options } of [
@@ -327,7 +325,7 @@ for (
         },
       },
     },
-    { name: "a book that does not exist", status: 404, options: { bookExists: false, body: kNewThread } },
+    { name: "a book that does not exist", status: 404, options: { uploaders: [], body: kNewThread } },
     {
       name: "a thread that is not this book's",
       status: 404,

@@ -27,15 +27,26 @@ export async function handleReviewCommentsRequest(
   try {
     return await answer(req, headers);
   } catch (error) {
-    if (!(error instanceof Refusal)) throw error;
-    return new Response(error.message, { status: error.status, headers });
+    if (error instanceof Refusal) {
+      return new Response(error.message, { status: error.status, headers });
+    }
+    // Without our CORS headers, a browser would not even let the player see that this was a 500.
+    console.error(error);
+    return new Response("Something went wrong", { status: 500, headers });
   }
 }
 
 // bloom-player runs inside apps as well as on Bloom Library, so its pages have many origins. That is
 // safe here: a request gets nothing without a session token, which no browser adds by itself.
+// workerOnly would answer OPTIONS for just our own sites, so it needs these headers too if this
+// function is ever wrapped in it.
 function getAnyOriginCorsHeaders(req: Request): Record<string, string> {
-  return { ...getCorsHeaders(req), "Access-Control-Allow-Origin": "*" };
+  return {
+    ...getCorsHeaders(req),
+    "Access-Control-Allow-Origin": "*",
+    // An open comments panel asks every minute; without this, each time would be two requests.
+    "Access-Control-Max-Age": "7200",
+  };
 }
 
 class Refusal extends Error {
@@ -59,22 +70,30 @@ async function answer(
   const environment = getEnvironment(req);
   const parseServer = new BloomParseServer(environment);
   const token = req.headers.get("Authentication-Token");
-  const user = token ? await parseServer.getLoggedInUserInfo(token) : null;
+  const [user, books] = await Promise.all([
+    token ? parseServer.getLoggedInUserInfo(token) : null,
+    token ? findBooks(path.bookId, parseServer) : [],
+  ]);
   if (!user) throw new Refusal(401, "Sign in to Bloom Library to see comments");
-
-  const book = await findBook(path.bookId, user, parseServer);
-  const bookId = book.objectId;
+  const book = chooseBook(books, user);
   if (!(await mayReview(user, book, parseServer))) {
     throw new Refusal(
       403,
       "Only the uploader and staff can comment on a book that is not a draft"
     );
   }
+
   const author = authorOf(user);
+  const getThread = (id: string) =>
+    store.getThread(environment, book.objectId, author.id, id);
 
   if (!threadId) {
     if (isRead) {
-      const threads = await store.getThreads(environment, bookId, author.email);
+      const threads = await store.getThreads(
+        environment,
+        book.objectId,
+        author.id
+      );
       return Response.json({ threads }, { headers });
     }
     const input = await readInput(req);
@@ -85,79 +104,100 @@ async function answer(
       parseContent(input),
       author
     );
-    return Response.json(
-      await store.getThread(environment, bookId, author.email, newId),
-      { headers }
-    );
+    return Response.json(await getThread(newId), { headers });
   }
 
   // Check that the thread is this book's, since that is the book we checked permission for.
-  const thread = await store.getThread(
-    environment,
-    bookId,
-    author.email,
-    threadId
-  );
+  const thread = await getThread(threadId);
   if (!thread) throw new Refusal(404, "No such thread");
+  if (isRead) return await answerScreenshot(thread, commentId!, headers);
+  await changeThread(thread, commentId, action, req, author);
+  return Response.json((await getThread(threadId)) ?? null, { headers });
+}
 
-  if (commentId) {
-    const comment = thread.comments.find((c) => c.id === commentId);
-    if (!comment) throw new Refusal(404, "No such comment");
-    if (action === "screenshot") {
-      const screenshot = await store.getScreenshot(commentId);
-      if (!screenshot) throw new Refusal(404, "No such screenshot");
-      return new Response(screenshot as BodyInit, {
-        headers: { ...headers, "Content-Type": "image/jpeg" },
-      });
-    }
-    if (!comment.isMine) {
-      throw new Refusal(403, "Only the person who wrote a comment can change it");
-    }
-    if (action === "edit") {
-      await store.editComment(commentId, parseContent(await readInput(req)).body);
-    } else {
-      if (commentId === threadId && thread.comments.length > 1) {
-        throw new Refusal(409, "A comment that has replies cannot be deleted");
-      }
-      await store.deleteComment(commentId);
-    }
-  } else if (action) {
-    await store.setResolved(
-      threadId,
-      action === "resolve" ? author.name : null
-    );
-  } else {
-    await store.addReply(threadId, parseContent(await readInput(req)), author);
+async function answerScreenshot(
+  thread: store.Thread,
+  commentId: string,
+  headers: Record<string, string>
+): Promise<Response> {
+  const comment = findComment(thread, commentId);
+  const screenshot = comment.hasScreenshot
+    ? await store.getScreenshot(commentId)
+    : undefined;
+  if (!screenshot) throw new Refusal(404, "No such screenshot");
+  return new Response(screenshot as BodyInit, {
+    headers: {
+      ...headers,
+      "Content-Type": "image/jpeg",
+      // A comment's screenshot never changes. The browser may keep it for the same login only.
+      "Cache-Control": "private, max-age=86400",
+      Vary: `${headers.Vary}, Authentication-Token`,
+    },
+  });
+}
+
+// Does what a POST about an existing thread asks for.
+async function changeThread(
+  thread: store.Thread,
+  commentId: string | undefined,
+  action: string | undefined,
+  req: Request,
+  author: store.Author
+): Promise<void> {
+  if (!commentId) {
+    if (action === "resolve") return await store.setResolved(thread.id, author.name);
+    if (action === "reopen") return await store.setResolved(thread.id, null);
+    const content = parseContent(await readInput(req));
+    return await store.addReply(thread.id, content, author);
   }
-  return Response.json(
-    (await store.getThread(environment, bookId, author.email, threadId)) ??
-      null,
-    { headers }
-  );
+  if (!findComment(thread, commentId).isMine) {
+    throw new Refusal(403, "Only the person who wrote a comment can change it");
+  }
+  if (action === "edit") {
+    const body = parseBody(await readInput(req));
+    return await store.editComment(commentId, body);
+  }
+  if (commentId === thread.id && thread.comments.length > 1) {
+    throw new Refusal(409, "A comment that has replies cannot be deleted");
+  }
+  await store.deleteComment(commentId);
+}
+
+function findComment(thread: store.Thread, commentId: string): store.Comment {
+  const comment = thread.comments.find((c) => c.id === commentId);
+  if (!comment) throw new Refusal(404, "No such comment");
+  return comment;
+}
+
+// The books that `id` names, which is either kind of id that kPath accepts.
+async function findBooks(
+  id: string,
+  parseServer: BloomParseServer
+): Promise<Book[]> {
+  const where = id.length === 10 ? { objectId: id } : { bookInstanceId: id };
+  const { books } = await parseServer.getBooks(JSON.stringify(where), [], {
+    keys: "draft,uploader,lastUploaded",
+  });
+  return books;
 }
 
 // Different people can upload the same book, and each upload is a book of its own on Bloom Library
 // with the same bookInstanceId. The user's own is then the one they mean.
-async function findBook(
-  id: string,
-  user: User,
-  parseServer: BloomParseServer
-): Promise<Book> {
-  const books = BloomParseServer.isValidDatabaseId(id)
-    ? [await parseServer.getBookByDatabaseId(id)].filter((b) => !!b)
-    : (await parseServer.getBooks(JSON.stringify({ bookInstanceId: id }))).books;
+function chooseBook(books: Book[], user: User): Book {
   if (books.length === 0) throw new Refusal(404, "No such book");
-  const book = books.length === 1
-    ? books[0]
-    : books.find((b) => BloomParseServer.isUploader(user, b));
-  if (!book) {
-    throw new Refusal(409, "Several people uploaded this book; give its Bloom Library id");
+  if (books.length === 1) return books[0];
+  const own = books.find((b) => BloomParseServer.isUploader(user, b));
+  if (!own) {
+    throw new Refusal(
+      409,
+      "Several people uploaded this book; give its Bloom Library id"
+    );
   }
-  return book;
+  return own;
 }
 
 // Anyone signed in may comment on a draft. On any other book, only its uploader and staff may.
-export async function mayReview(
+async function mayReview(
   user: User,
   book: Book,
   parseServer: BloomParseServer
@@ -173,7 +213,7 @@ export async function mayReview(
 // the @, because on a draft they can be anyone who has signed up.
 function authorOf(user: User): store.Author {
   const email = user.email || user.username;
-  return { name: email.split("@")[0], email };
+  return { id: user.objectId, name: email.split("@")[0], email };
 }
 
 type Input = Record<string, unknown>;
@@ -189,11 +229,18 @@ const kMaxScreenshotBytes = 2 * 1024 * 1024;
 const kMaxPageHtmlLength = 1024 * 1024;
 
 function parseContent(input: Input): store.Content {
+  return {
+    body: parseBody(input),
+    screenshot: parseScreenshot(input.screenshot),
+  };
+}
+
+function parseBody(input: Input): string {
   const body = typeof input.body === "string" ? input.body.trim() : "";
   if (body === "" || body.length > kMaxBodyLength) {
     throw new Refusal(400, `body must have 1 to ${kMaxBodyLength} characters`);
   }
-  return { body, screenshot: parseScreenshot(input.screenshot) };
+  return body;
 }
 
 function parseScreenshot(dataUrl: unknown): Uint8Array | null {
@@ -202,10 +249,9 @@ function parseScreenshot(dataUrl: unknown): Uint8Array | null {
   let bytes = new Uint8Array();
   if (typeof dataUrl === "string" && dataUrl.startsWith(prefix)) {
     try {
-      bytes = Uint8Array.from(
-        atob(dataUrl.slice(prefix.length)),
-        (c) => c.charCodeAt(0)
-      );
+      const binary = atob(dataUrl.slice(prefix.length));
+      bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
     } catch {
       // Not base64: refused below, as having none of a JPEG's bytes.
     }
@@ -257,13 +303,14 @@ const kPath = new RegExp(
   "i"
 );
 
-export function parsePath(pathname: string): Path | undefined {
+function parsePath(pathname: string): Path | undefined {
   const match = kPath.exec(pathname);
   if (!match) return undefined;
   return {
     bookId: match[1],
-    threadId: match[2],
-    commentId: match[4],
+    // As the database writes them, since we compare them with its answers.
+    threadId: match[2]?.toLowerCase(),
+    commentId: match[4]?.toLowerCase(),
     action: (match[3] ?? match[5])?.toLowerCase(),
   };
 }
