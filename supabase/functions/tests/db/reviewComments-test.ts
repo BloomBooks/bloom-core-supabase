@@ -1,11 +1,12 @@
 import { assert, assertEquals } from "@std/assert";
 import { handleReviewCommentsRequest } from "../../reviewComments/handler.ts";
+import { answerAsParse } from "../playedParse.ts";
 
 // The reviewComments function and a worker, with the real database of the local Supabase stack
 // behind them. Only Parse is played here. Run this with `pnpm test:db`, with the stack running.
 // Each test has a book of its own and removes its comments, so other comments there are safe.
 
-const kLocalUrl = Deno.env.get("LOCAL_SUPABASE_URL") ?? "http://127.0.0.1:54321";
+const kLocalUrl = `http://127.0.0.1:${Deno.env.get("SUPABASE_API_PORT") ?? 54321}`;
 // Every local stack has this secret. It opens nothing else, so these tests cannot reach a project.
 const kLocalJwtSecret = "super-secret-jwt-token-with-at-least-32-characters-long";
 const kLocalKey = await makeServiceRoleKey();
@@ -73,28 +74,11 @@ const claim = (threadId: string, workerName: string): Promise<string | null> =>
 const answer = (claim: string, reply: string): Promise<boolean> =>
   askDatabase("POST", "rpc/answer_review_thread", { claim, reply });
 
-// The part of Parse that the function uses. Session tokens are the people's names, and the uploader
-// has one book, which is not a draft.
 function playParse(url: URL, init: RequestInit | undefined, bookId: string) {
-  if (url.pathname.endsWith("/users/me")) {
-    const objectId = new Headers(init?.headers).get("X-Parse-Session-Token");
-    return Response.json({ objectId, email: `${objectId}@example.com` });
-  }
-  if (url.pathname.endsWith("/roles")) {
-    const isStaff = url.searchParams.get("where")!.includes('"staff"');
-    return Response.json({ results: isStaff ? [{}] : [] });
-  }
-  if (url.pathname.endsWith("/classes/books")) {
-    return Response.json({
-      results: [{
-        objectId: bookId,
-        draft: false,
-        uploader: { objectId: "uploader" },
-        lastUploaded: { iso: "2026-12-01T00:00:00Z" },
-      }],
-    });
-  }
-  throw new Error("unexpected request to " + url);
+  const book = { objectId: bookId, draft: false, uploader: "uploader" };
+  const answer = answerAsParse(url, init, [book]);
+  if (!answer) throw new Error("unexpected request to " + url);
+  return answer;
 }
 
 type Book = {
@@ -182,13 +166,9 @@ testWithDatabase("people discuss a page and resolve it", async (book) => {
   assertEquals(seen.languageTag, "fr");
   assertEquals(seen.bookUploadedAt.slice(0, 10), "2026-12-01");
   // The SHA-256 of that HTML in UTF-8, which the player compares with the page as it is now.
-  const hash = await crypto.subtle.digest(
-    "SHA-256",
-    new TextEncoder().encode("<div>é</div>")
-  );
   assertEquals(
     seen.pageHtmlSha256,
-    Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("")
+    "60bf46d669282a07119cbb13bc3a202bcc4869002ec4e4710ffe4fd2c72a48fc"
   );
   assertEquals(
     seen.comments.map((c: any) => [c.body, c.authorName, c.isMine, c.hasScreenshot]),
@@ -240,13 +220,19 @@ testWithDatabase("deleting the only comment removes the thread", async (book) =>
 
 testWithDatabase("the largest that the function lets in fits", async (book) => {
   const picture = makeJpeg(2 * 1024 * 1024);
+  const pageHtml = "é".repeat(1024 * 1024);
   const thread = await book.get("uploader", "", {
     ...kNewThread,
     body: "x".repeat(5000),
     screenshot: picture.dataUrl,
-    pageHtml: "é".repeat(1024 * 1024),
+    pageHtml,
   });
   assertEquals(thread.comments[0].body.length, 5000);
+  const [row] = await askDatabase(
+    "GET",
+    `review_comments?select=page_html&id=eq.${thread.id}`
+  );
+  assert(row.page_html === pageHtml);
   const answered = await book.ask("uploader", `/${thread.id}/${thread.id}:screenshot`);
   const bytes = new Uint8Array(await answered.arrayBuffer());
   assert(bytes.length === picture.bytes.length && bytes.every((b, i) => b === picture.bytes[i]));
