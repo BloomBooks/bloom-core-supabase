@@ -25,6 +25,7 @@ export type Book = {
   updateSource: string;
   uploadPendingTimestamp: number;
   inCirculation: boolean;
+  draft?: boolean;
   ACL: Record<string, any>;
   harvestState: string;
   // Parse dates. Absent on records that never got that far (e.g. a book
@@ -316,6 +317,31 @@ export default class BloomParseServer {
     if (!userInfo?.objectId) return false;
 
     return bookInfo.uploader.objectId === userInfo.objectId;
+  }
+
+  public async isModerator(userInfo: User): Promise<boolean> {
+    const url = new URL(`${this.getParseUrlBase()}/roles`);
+    url.searchParams.append(
+      "where",
+      JSON.stringify({
+        name: "moderator",
+        users: {
+          __type: "Pointer",
+          className: "_User",
+          objectId: userInfo.objectId,
+        },
+      })
+    );
+    const response = await fetch(url.toString(), {
+      headers: {
+        "X-Parse-Application-Id": this.getParseAppId(),
+      },
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to check moderator role: ${response.statusText}`);
+    }
+    const data = await response.json();
+    return data?.results?.length > 0;
   }
 
   public async getLanguages() {
