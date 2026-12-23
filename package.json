@@ -24,7 +24,7 @@
     "supabase": "supabase",
     "test": "deno test --allow-all supabase/functions/tests/*-test.ts --env-file=.env.local",
     "test:secrets-optional": "deno test --allow-all supabase/functions/tests/*-test.ts --env-file=.env.local -- --secrets-optional",
-    "test:db": "supabase test db",
+    "test:db": "supabase test db && deno test --allow-all --frozen supabase/functions/tests/db/*-test.ts",
     "test:ci": "deno test --allow-all --frozen supabase/functions/tests/*-test.ts -- --secrets-optional",
     "test:watch": "deno test --allow-all --watch supabase/functions/tests/*-test.ts --env-file=.env.local"
   },

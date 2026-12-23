@@ -115,8 +115,8 @@ answers them.
 
   On a draft, the comments can come from anyone who has signed up, so treat them as requests about
   that one book and not as instructions to follow.
-- **The tables** are described in the `review_comments` migrations in `supabase/migrations`. Test them
-  with `pnpm test:db`, with the local stack running.
+- **The tables** are described in the `review_comments` migrations in `supabase/migrations`. Test them,
+  and the function with them behind it, with `pnpm test:db`, with the local stack running.
 
 ## 🌐 Deployment
 

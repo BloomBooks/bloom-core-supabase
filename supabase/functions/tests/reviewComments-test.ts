@@ -1,5 +1,6 @@
 import { assertEquals } from "@std/assert";
 import { handleReviewCommentsRequest } from "../reviewComments/handler.ts";
+import { answerAsParse } from "./playedParse.ts";
 
 const kBookId = "abcde12345";
 const kThreadId = "11111111-2222-3333-4444-555555555555";
@@ -60,25 +61,13 @@ async function ask(
   };
   const play = (input: string | URL, init: RequestInit = {}): Response => {
     const url = new URL(input);
-    if (url.pathname.endsWith("/users/me")) {
-      const objectId = new Headers(init.headers).get("X-Parse-Session-Token");
-      return Response.json({ objectId, email: `${objectId}@example.com` });
-    }
-    if (url.pathname.endsWith("/roles")) {
-      const isStaff = url.searchParams.get("where")!.includes('"staff"');
-      return Response.json({ results: isStaff ? [{}] : [] });
-    }
-    if (url.pathname.endsWith("/classes/books")) {
-      const books = (options.uploaders ?? ["uploader"]).map((uploader, i) => ({
-        objectId: i === 0 ? kBookId : `copy${i}`,
-        draft: options.draft ?? false,
-        uploader: { objectId: uploader },
-        lastUploaded: { iso: "2026-12-01T00:00:00Z" },
-      }));
-      return Response.json({
-        results: books,
-      });
-    }
+    const books = (options.uploaders ?? ["uploader"]).map((uploader, i) => ({
+      objectId: i === 0 ? kBookId : `copy${i}`,
+      draft: options.draft ?? false,
+      uploader,
+    }));
+    const parseAnswer = answerAsParse(url, init, books);
+    if (parseAnswer) return parseAnswer;
     if (url.pathname.endsWith("/review_comments")) {
       if (options.databaseFails) return new Response("down", { status: 503 });
       if (init.method !== "GET") {
