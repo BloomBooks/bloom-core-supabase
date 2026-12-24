@@ -74,8 +74,12 @@ const claim = (threadId: string, workerName: string): Promise<string | null> =>
 const answer = (claim: string, reply: string): Promise<boolean> =>
   askDatabase("POST", "rpc/answer_review_thread", { claim, reply });
 
+// Each book has a tag of its own, by which people can be invited to review it.
+const tagOf = (bookId: string) => `tag:${bookId}`;
+
 function playParse(url: URL, init: RequestInit | undefined, bookId: string) {
-  const book = { objectId: bookId, draft: false, uploader: "uploader" };
+  const tags = [tagOf(bookId)];
+  const book = { objectId: bookId, draft: false, uploader: "uploader", tags };
   const answer = answerAsParse(url, init, [book]);
   if (!answer) throw new Error("unexpected request to " + url);
   return answer;
@@ -136,6 +140,7 @@ function testWithDatabase(name: string, run: (book: Book) => Promise<void>) {
           : Deno.env.set(name, previous[i]!)
       );
       await removeComments(id);
+      await askDatabase("DELETE", `invited_reviewers?book_tag=eq.${tagOf(id)}`);
     }
   });
 }
@@ -209,6 +214,30 @@ testWithDatabase("what someone may not do changes nothing", async (book) => {
   assertEquals(await refusal("uploader", `${own}:delete`, {}), 409); // it has a reply
 
   assertEquals((await book.get("uploader")).threads, before);
+});
+
+testWithDatabase("someone may comment only while they are invited", async (book) => {
+  const invitation = {
+    email: "stranger@example.com",
+    parse_environment: "dev",
+    book_tag: tagOf(book.id),
+  };
+  const status = async () => {
+    const response = await book.ask("stranger");
+    await response.body?.cancel();
+    return response.status;
+  };
+  await askDatabase("POST", "invited_reviewers", { ...invitation, parse_environment: "prod" });
+  assertEquals(await status(), 403);
+
+  await askDatabase("POST", "invited_reviewers", invitation);
+  const thread = await book.get("stranger", "", kNewThread);
+  await book.get("uploader", `/${thread.id}`, { body: "Which part?" });
+  const { threads: [seen] } = await book.get("stranger", "");
+  assertEquals(seen.comments.map((c: any) => c.authorName), ["stranger", "uploader"]);
+
+  await askDatabase("DELETE", `invited_reviewers?book_tag=eq.${tagOf(book.id)}`);
+  assertEquals(await status(), 403);
 });
 
 testWithDatabase("deleting the only comment removes the thread", async (book) => {

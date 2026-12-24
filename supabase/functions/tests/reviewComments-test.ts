@@ -1,6 +1,6 @@
 import { assertEquals } from "@std/assert";
 import { handleReviewCommentsRequest } from "../reviewComments/handler.ts";
-import { answerAsParse } from "./playedParse.ts";
+import { answerAsParse, SignIn } from "./playedParse.ts";
 
 const kBookId = "abcde12345";
 const kThreadId = "11111111-2222-3333-4444-555555555555";
@@ -11,6 +11,7 @@ const kNewThread = { pageId: "page-a", body: "Issue" };
 
 type Person = "uploader" | "staff" | "other";
 type Write = { method: string; params: URLSearchParams; row: any };
+type Invitation = { email: string; parse_environment: string; book_tag: string };
 type Options = {
   path?: string;
   method?: string;
@@ -18,6 +19,9 @@ type Options = {
   as?: Person;
   draft?: boolean;
   uploaders?: string[]; // one for each copy of the book on Bloom Library
+  tags?: string[]; // of the book
+  invitations?: Invitation[]; // the rows of invited_reviewers
+  signIn?: SignIn;
   threadExists?: boolean;
   databaseFails?: boolean;
   thread?: Record<string, unknown>; // columns that differ from an ordinary thread's
@@ -65,9 +69,19 @@ async function ask(
       objectId: i === 0 ? kBookId : `copy${i}`,
       draft: options.draft ?? false,
       uploader,
+      tags: options.tags,
     }));
-    const parseAnswer = answerAsParse(url, init, books);
+    const parseAnswer = answerAsParse(url, init, books, options.signIn);
     if (parseAnswer) return parseAnswer;
+    if (url.pathname.endsWith("/invited_reviewers")) {
+      const params = url.searchParams;
+      return Response.json(
+        (options.invitations ?? []).filter((row) =>
+          params.get("email") === `eq.${row.email}` &&
+          params.get("parse_environment") === `eq.${row.parse_environment}`
+        )
+      );
+    }
     if (url.pathname.endsWith("/review_comments")) {
       if (options.databaseFails) return new Response("down", { status: 503 });
       if (init.method !== "GET") {
@@ -137,6 +151,61 @@ for (
       status
     );
     const started = await ask({ as, draft, method: "POST", body: kNewThread });
+    assertEquals(started.status, status);
+    assertEquals(started.writes.length, status === 200 ? 1 : 0);
+  });
+}
+
+const kInvitation = {
+  email: "other@example.com",
+  parse_environment: "dev",
+  book_tag: "tag:project",
+};
+for (
+  const { name, status, options } of [
+    { name: "an invited reviewer", status: 200, options: {} },
+    {
+      name: "an invited reviewer who capitalizes their address",
+      status: 200,
+      options: { signIn: { verifiedEmail: "Other@Example.com" } },
+    },
+    {
+      name: "a reviewer who is invited to other books",
+      status: 403,
+      options: { invitations: [{ ...kInvitation, book_tag: "tag:project-2" }] },
+    },
+    { name: "an invited reviewer, on a book with no tags,", status: 403, options: { tags: undefined } },
+    {
+      name: "a reviewer who is invited on another Parse server",
+      status: 403,
+      options: { invitations: [{ ...kInvitation, parse_environment: "prod" }] },
+    },
+    {
+      name: "someone else",
+      status: 403,
+      options: { invitations: [{ ...kInvitation, email: "another@example.com" }] },
+    },
+    {
+      name: "someone who states an invited address, but proved another,",
+      status: 403,
+      options: { signIn: { verifiedEmail: "impostor@example.com" } },
+    },
+    {
+      name: "someone who states an invited address, and proved none,",
+      status: 403,
+      options: { signIn: { verifiedEmail: null } },
+    },
+    {
+      name: "someone who signed in to an invited account with a password",
+      status: 403,
+      options: { signIn: { authProvider: "password" } },
+    },
+  ] as { name: string; status: number; options: Options }[]
+) {
+  Deno.test(`reviewComments - ${name} gets ${status}`, async () => {
+    const all = { tags: ["topic:Math", "tag:project"], invitations: [kInvitation], ...options };
+    assertEquals((await ask({ as: "other", ...all })).status, status);
+    const started = await post("other", kBookId, kNewThread, all);
     assertEquals(started.status, status);
     assertEquals(started.writes.length, status === 200 ? 1 : 0);
   });
