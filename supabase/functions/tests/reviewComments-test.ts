@@ -193,7 +193,7 @@ for (
     {
       name: "someone who states an invited address, and proved none,",
       status: 403,
-      options: { signIn: { verifiedEmail: undefined } },
+      options: { signIn: { verifiedEmail: null } },
     },
     {
       name: "someone who signed in to an invited account with a password",

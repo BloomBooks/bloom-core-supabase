@@ -43,6 +43,7 @@ export type Thread = {
   comments: Comment[]; // the one that started the thread, then the replies
 };
 
+const kComments = "review_comments";
 const kCommentColumns =
   "id,body,has_screenshot,author_name,author_id,author_is_bot,created_at,edited_at";
 const kThreadColumns =
@@ -57,7 +58,7 @@ export async function getThreads(
   viewerId: string,
   threadId?: string
 ): Promise<Thread[]> {
-  const rows = await request("GET", {
+  const rows = await request(kComments, "GET", {
     select: kThreadColumns,
     parse_environment: `eq.${environment}`,
     book_id: `eq.${bookId}`,
@@ -86,7 +87,7 @@ export async function startThread(
   content: Content,
   author: Author
 ): Promise<string> {
-  const [row] = await request("POST", {}, {
+  const [row] = await request(kComments, "POST", {}, {
     parse_environment: environment,
     book_id: book.objectId,
     book_uploaded_at: book.lastUploaded?.iso ?? null,
@@ -109,7 +110,7 @@ export async function addReply(
   content: Content,
   author: Author
 ): Promise<void> {
-  await request("POST", {}, {
+  await request(kComments, "POST", {}, {
     parent_id: threadId,
     ...commentRow(content, author),
   });
@@ -119,14 +120,14 @@ export async function editComment(
   commentId: string,
   body: string
 ): Promise<void> {
-  await request("PATCH", { id: `eq.${commentId}` }, {
+  await request(kComments, "PATCH", { id: `eq.${commentId}` }, {
     body,
     edited_at: new Date().toISOString(),
   });
 }
 
 export async function deleteComment(commentId: string): Promise<void> {
-  await request("DELETE", { id: `eq.${commentId}` });
+  await request(kComments, "DELETE", { id: `eq.${commentId}` });
 }
 
 // Resolves the thread in this person's name, or reopens it when the name is null.
@@ -134,7 +135,7 @@ export async function setResolved(
   threadId: string,
   byName: string | null
 ): Promise<void> {
-  await request("PATCH", { id: `eq.${threadId}` }, {
+  await request(kComments, "PATCH", { id: `eq.${threadId}` }, {
     resolved_by_name: byName,
     resolved_at: byName === null ? null : new Date().toISOString(),
   });
@@ -143,7 +144,7 @@ export async function setResolved(
 export async function getScreenshot(
   commentId: string
 ): Promise<Uint8Array | undefined> {
-  const [row] = await request("GET", {
+  const [row] = await request(kComments, "GET", {
     select: "screenshot",
     id: `eq.${commentId}`,
   });
@@ -155,17 +156,12 @@ export async function getInvitedTags(
   environment: Environment,
   email: string
 ): Promise<string[]> {
-  const rows = await request(
-    "GET",
-    {
-      select: "book_tag",
-      parse_environment: `eq.${environment}`,
-      // The table holds only lower case.
-      email: `eq.${email.toLowerCase()}`,
-    },
-    undefined,
-    "invited_reviewers"
-  );
+  const rows = await request("invited_reviewers", "GET", {
+    select: "book_tag",
+    parse_environment: `eq.${environment}`,
+    // The table holds only lower case.
+    email: `eq.${email.toLowerCase()}`,
+  });
   return rows.map((row) => row.book_tag);
 }
 
@@ -234,10 +230,10 @@ function toThread(row: any, viewerId: string): Thread {
 // Asks the database, which answers with the rows read or written: just their ids, unless `params`
 // selects other columns. Supabase gives every function the two variables used here.
 async function request(
+  table: string,
   method: string,
   params: Record<string, string>,
-  body?: unknown,
-  table = "review_comments"
+  body?: unknown
 ): Promise<any[]> {
   const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
   const url = `${Deno.env.get("SUPABASE_URL")}/rest/v1/${table}?` +

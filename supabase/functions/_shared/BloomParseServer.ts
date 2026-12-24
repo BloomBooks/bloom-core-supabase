@@ -317,7 +317,8 @@ export default class BloomParseServer {
   // Use this, and not User.email, to let someone in because of their address: a Parse account can
   // state any email, and Parse's emailVerified is not kept up. The id in authData.bloom is an address
   // that Firebase has verified. The session must be from a sign-in through Firebase too, because an
-  // account can also have a password, which says nothing about the address.
+  // account can also have a password, which says nothing about the address. This relies on the class
+  // permissions of _User, which let nobody update a user from outside: keep them so.
   public async getVerifiedEmail(user: User): Promise<string | undefined> {
     const email = user.authData?.bloom?.id;
     if (!email) return undefined;
