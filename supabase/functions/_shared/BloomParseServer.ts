@@ -12,6 +12,8 @@ export type User = {
   email: string;
   username: string;
   sessionToken: string;
+  // Present once the person has signed in through Bloom Library. See getVerifiedEmail.
+  authData?: { bloom?: { id: string } };
 };
 
 export type Book = {
@@ -309,6 +311,27 @@ export default class BloomParseServer {
     } catch (error) {
       return null; // not a valid session token; no user info to return
     }
+  }
+
+  // The email address that this person proved to be theirs when they signed in, or undefined.
+  // Use this, and not User.email, to let someone in because of their address: a Parse account can
+  // state any email, and Parse's emailVerified is not kept up. The id in authData.bloom is an address
+  // that Firebase has verified. The session must be from a sign-in through Firebase too, because an
+  // account can also have a password, which says nothing about the address.
+  public async getVerifiedEmail(user: User): Promise<string | undefined> {
+    const email = user.authData?.bloom?.id;
+    if (!email) return undefined;
+    const response = await fetch(`${this.getParseUrlBase()}/sessions/me`, {
+      headers: {
+        "X-Parse-Application-Id": this.getParseAppId(),
+        "X-Parse-Session-Token": user.sessionToken,
+      },
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to check the session: ${response.statusText}`);
+    }
+    const session = await response.json();
+    return session.createdWith?.authProvider === "bloom" ? email : undefined;
   }
 
   // Helper methods for permission checking

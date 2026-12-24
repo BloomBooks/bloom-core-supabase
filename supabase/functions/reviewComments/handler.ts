@@ -79,7 +79,7 @@ async function answer(
   if (!(await mayReview(user, book, parseServer))) {
     throw new Refusal(
       403,
-      "Only the uploader and staff can comment on a book that is not a draft"
+      "Only the uploader, invited reviewers and staff can comment on a book that is not a draft"
     );
   }
 
@@ -176,7 +176,7 @@ async function findBooks(
 ): Promise<Book[]> {
   const where = id.length === 10 ? { objectId: id } : { bookInstanceId: id };
   const { books } = await parseServer.getBooks(JSON.stringify(where), [], {
-    keys: "draft,uploader,lastUploaded",
+    keys: "draft,uploader,lastUploaded,tags",
   });
   return books;
 }
@@ -196,7 +196,8 @@ function chooseBook(books: Book[], user: User): Book {
   return own;
 }
 
-// Anyone signed in may comment on a draft. On any other book, only its uploader and staff may.
+// Anyone signed in may comment on a draft. On any other book, only its uploader, staff and the
+// people who have been invited to review it may.
 async function mayReview(
   user: User,
   book: Book,
@@ -205,8 +206,25 @@ async function mayReview(
   return (
     book.draft === true ||
     BloomParseServer.isUploader(user, book) ||
-    (await parseServer.isModerator(user))
+    (await parseServer.isModerator(user)) ||
+    (await isInvited(user, book, parseServer))
   );
+}
+
+// The invited_reviewers table invites an email address to review the books that have a tag.
+async function isInvited(
+  user: User,
+  book: Book,
+  parseServer: BloomParseServer
+): Promise<boolean> {
+  if (!book.tags?.length) return false;
+  const email = await parseServer.getVerifiedEmail(user);
+  if (!email) return false;
+  const invitedTags = await store.getInvitedTags(
+    parseServer.getEnvironment(),
+    email
+  );
+  return book.tags.some((tag) => invitedTags.includes(tag));
 }
 
 // Parse has no name for a person, only an email address. Other people see just the part before

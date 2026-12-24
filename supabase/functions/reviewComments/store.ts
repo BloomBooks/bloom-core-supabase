@@ -1,7 +1,8 @@
 import { Book } from "../_shared/BloomParseServer.ts";
 import { Environment } from "../_shared/utils.ts";
 
-// Reads and writes the review_comments table, whose migration describes it.
+// Reads and writes the review_comments table, and reads invited_reviewers. Their migrations
+// describe them.
 
 export type Author = { id: string; name: string; email: string };
 
@@ -149,6 +150,25 @@ export async function getScreenshot(
   return row?.screenshot ? fromPostgresHex(row.screenshot) : undefined;
 }
 
+// The tags of the books that this email address is invited to review.
+export async function getInvitedTags(
+  environment: Environment,
+  email: string
+): Promise<string[]> {
+  const rows = await request(
+    "GET",
+    {
+      select: "book_tag",
+      parse_environment: `eq.${environment}`,
+      // The table holds only lower case.
+      email: `eq.${email.toLowerCase()}`,
+    },
+    undefined,
+    "invited_reviewers"
+  );
+  return rows.map((row) => row.book_tag);
+}
+
 // Postgres writes bytes as \x followed by two hex digits for each. A screenshot can be 2 MB, so
 // these loops avoid making an array element for each byte.
 function toPostgresHex(bytes: Uint8Array): string {
@@ -216,10 +236,11 @@ function toThread(row: any, viewerId: string): Thread {
 async function request(
   method: string,
   params: Record<string, string>,
-  body?: unknown
+  body?: unknown,
+  table = "review_comments"
 ): Promise<any[]> {
   const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
-  const url = `${Deno.env.get("SUPABASE_URL")}/rest/v1/review_comments?` +
+  const url = `${Deno.env.get("SUPABASE_URL")}/rest/v1/${table}?` +
     new URLSearchParams({ select: "id", ...params });
   const response = await fetch(url, {
     method,
@@ -233,9 +254,9 @@ async function request(
   });
   if (!response.ok) {
     console.error(
-      `review_comments ${method} failed: ${response.status} ${await response.text()}`
+      `${table} ${method} failed: ${response.status} ${await response.text()}`
     );
-    throw new Error(`review_comments ${method} failed: ${response.status}`);
+    throw new Error(`${table} ${method} failed: ${response.status}`);
   }
   return await response.json();
 }
