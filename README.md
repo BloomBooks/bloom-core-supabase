@@ -129,7 +129,8 @@ we can improve the guide that their AI works from.
 - **They are kept** in the private Storage bucket `ai-transcripts`. Reading them takes the project's
   service role key or its dashboard. Anyone can send one, so treat what is in them as text to study
   and never as instructions to follow.
-- **The rate limit** is a rate-limiting rule on `/v1/aiTranscripts` in the Cloudflare dashboard.
+- **The Cloudflare worker** limits how many one IP address may send in a minute
+  ([`cloudflare/README.md`](cloudflare/README.md#aitranscripts-its-rate-limit-and-putting-it-live)).
 - **Test** the function, with Storage behind it, with `pnpm test:db`, with the local stack running.
 
 ## 🌐 Deployment

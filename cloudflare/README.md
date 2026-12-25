@@ -39,7 +39,8 @@ npx wrangler versions upload --env staging
 npx wrangler versions deploy --env staging
 ```
 
-`wrangler.toml` holds the routes, variables, KV bindings and the Workers logs setting. Secrets are
+`wrangler.toml` holds the routes, variables, KV bindings, the rate limit of
+`aiTranscripts` (which needs Wrangler 4.36 or later) and the Workers logs setting. Secrets are
 set separately with `npx wrangler secret put <NAME>` (plus `--env staging`).
 
 ## The gateway: `/v1/gateway/{service}`
@@ -309,7 +310,7 @@ worker can stay; it passes the old function's 200s through.
 
 `supabase/functions/tests/cloudflare-worker-test.ts` unit-tests the worker under Deno (part of
 `pnpm test`). To run the real worker in `workerd` against a locally served function, copy
-`worker.js`, `gateway/` and `wrangler.toml` to a scratch folder; in the copy change `url.protocol = "https:"`
+this folder to a scratch folder; in the copy change `url.protocol = "https:"`
 and `url.port = ""` to `"http:"` and the function's port, and set
 `SUPABASE_FUNCTIONS_HOST = "localhost"`; run `npx wrangler dev --var
 BLOOM_WORKER_SECRET:<the value in your .env.local>` there and curl
@@ -340,7 +341,7 @@ auth headers get dropped on cross-origin redirects.
 
 - [`worker.js`](worker.js) — the worker's entry point and router (ES module, no dependencies)
 - [`gateway/`](gateway/) — the gateway pipeline, its login step and one module per service
-- [`wrangler.toml`](wrangler.toml) — the deployment config: routes, variables, KV bindings, logs
+- [`wrangler.toml`](wrangler.toml) — the deployment config: routes, variables, KV bindings, the rate limit, logs
 
 ## How they were deployed (reference)
 
@@ -443,6 +444,44 @@ version (`wrangler deployments status`) for rollback, and check that staging isn
 another branch's work. The dashboard's "Add route" button may be disabled for a developer; the
 Cloudflare API (`POST /zones/<zone>/workers/routes`) with the same login adds one route without
 touching the others. Avoid `wrangler triggers deploy`, which rewrites all of a worker's routes.
+
+### `aiTranscripts`: its rate limit, and putting it live
+
+Anybody can send a file to `aiTranscripts`, because Bloom sends transcripts without a login. So the
+worker lets one IP address send 30 a minute, and answers any more with a 429. The limit is the
+`TRANSCRIPT_LIMIT` binding in [`wrangler.toml`](wrangler.toml), and `refuseTooManyTranscripts` in
+[`worker.js`](worker.js) applies it to `PUT` requests to `/v1/aiTranscripts/...` alone. It is
+[Cloudflare's rate limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/),
+so there is nothing to set up in the dashboard. It counts in each Cloudflare location separately, and
+the count is approximate. If the binding is missing or fails, the worker lets the upload through and
+logs an error.
+
+**Staging.** The function and its Storage bucket are on the staging Supabase project. The address will
+work once somebody with Workers permission has published the staging worker, from this folder on an
+up-to-date `develop`:
+
+```bash
+npx wrangler@latest versions upload --env staging
+npx wrangler@latest versions deploy --env staging    # choose the version just uploaded, at 100%
+```
+
+Then check it. The loop sends 40 uploads, and the last ones should answer 429:
+
+```bash
+URL=https://staging-api.bloomlibrary.org/v1/aiTranscripts/11111111-2222-3333-4444-555555555555
+# 400 "The body must be a zip"; a 404 means that the worker is not live yet
+curl -s -w ' %{http_code}\n' -X PUT -H "X-Bloom-Transcript-Secret: $(openssl rand -hex 32)" -d x "$URL"
+for i in $(seq 40); do curl -s -o /dev/null -w '%{http_code} ' -X PUT -d x "$URL"; done
+```
+
+**Production, later:**
+
+1. Apply the `ai_transcripts` migration to the production Supabase project, and merge `develop` to
+   `main`, which deploys the function.
+2. Add `"aiTranscripts"` to production's `SUPABASE_FUNCTIONS` in `wrangler.toml`. The limit is there
+   already.
+3. Publish the worker with the two commands above, with `--env=""` in place of `--env staging`, and
+   check it in the same way at `api.bloomlibrary.org`.
 
 ### Moving `social`
 
