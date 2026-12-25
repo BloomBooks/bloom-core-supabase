@@ -76,6 +76,7 @@ SUPABASE_FUNCTIONS = [
   "social",
   "subscriptionInfo",
   "opds",
+  "aiTranscripts",
 ]
 # The Azure Functions app (the DNS target of api.bloomlibrary.org). Needed on
 # staging so non-fs paths on staging-api.bloomlibrary.org reach Azure.

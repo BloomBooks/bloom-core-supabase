@@ -1,39 +1,13 @@
 import { assert, assertEquals } from "@std/assert";
 import { handleReviewCommentsRequest } from "../../reviewComments/handler.ts";
 import { answerAsParse } from "../playedParse.ts";
+import { kLocalKey, kLocalUrl } from "./localStack.ts";
 
 // The reviewComments function and a worker, with the real database of the local Supabase stack
 // behind them. Only Parse is played here. Run this with `pnpm test:db`, with the stack running.
 // Each test has a book of its own and removes its comments, so other comments there are safe.
 
-const kLocalUrl = `http://127.0.0.1:${Deno.env.get("SUPABASE_API_PORT") ?? 54321}`;
-// Every local stack has this secret. It opens nothing else, so these tests cannot reach a project.
-const kLocalJwtSecret = "super-secret-jwt-token-with-at-least-32-characters-long";
-const kLocalKey = await makeServiceRoleKey();
-
 type Person = "uploader" | "staff" | "stranger";
-
-function base64Url(bytes: Uint8Array): string {
-  return btoa(String.fromCharCode(...bytes))
-    .replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
-}
-
-async function makeServiceRoleKey(): Promise<string> {
-  const encode = (text: string) => new TextEncoder().encode(text);
-  const part = (value: unknown) => base64Url(encode(JSON.stringify(value)));
-  const unsigned = `${part({ alg: "HS256", typ: "JWT" })}.${
-    part({ role: "service_role", exp: Math.floor(Date.now() / 1000) + 3600 })
-  }`;
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encode(kLocalJwtSecret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const signature = await crypto.subtle.sign("HMAC", key, encode(unsigned));
-  return `${unsigned}.${base64Url(new Uint8Array(signature))}`;
-}
 
 // Asks the database directly, as a worker does.
 async function askDatabase(

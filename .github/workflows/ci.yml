@@ -63,9 +63,9 @@ jobs:
         with:
           deno-version: v2.x
 
-      # This applies the migrations. The tests need only the database and its REST API.
+      # This applies the migrations. The tests need only the database, its REST API and Storage.
       - name: Start the local stack
-        run: pnpm supabase start -x gotrue,realtime,storage-api,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
+        run: pnpm supabase start -x gotrue,realtime,imgproxy,mailpit,postgres-meta,studio,edge-runtime,logflare,vector,supavisor
 
       - name: Run the tests
         run: pnpm test:db

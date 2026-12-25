@@ -194,3 +194,16 @@ export async function secretsMatch(
   }
   return difference === 0;
 }
+
+// Two lowercase hex digits for each byte. Bytes can be megabytes, so this avoids making an array
+// element for each of them.
+export function toHex(bytes: Uint8Array): string {
+  let hex = "";
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+}
+
+export async function sha256Hex(text: string): Promise<string> {
+  const bytes = new TextEncoder().encode(text);
+  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+}

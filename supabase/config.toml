@@ -385,3 +385,6 @@ verify_jwt = false
 
 [functions.reviewComments]
 verify_jwt = false
+
+[functions.aiTranscripts]
+verify_jwt = false
