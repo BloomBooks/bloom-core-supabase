@@ -1,5 +1,5 @@
 import { Book } from "../_shared/BloomParseServer.ts";
-import { Environment } from "../_shared/utils.ts";
+import { Environment, sha256Hex, toHex } from "../_shared/utils.ts";
 
 // Reads and writes the review_comments table, whose migration describes it.
 
@@ -150,7 +150,7 @@ export async function getScreenshot(
 }
 
 // Postgres writes bytes as \x followed by two hex digits for each. A screenshot can be 2 MB, so
-// these loops avoid making an array element for each byte.
+// fromPostgresHex avoids making an array element for each byte.
 function toPostgresHex(bytes: Uint8Array): string {
   return "\\x" + toHex(bytes);
 }
@@ -160,16 +160,6 @@ function fromPostgresHex(hex: string): Uint8Array {
     bytes[i] = parseInt(hex.substring(2 * i + 2, 2 * i + 4), 16);
   }
   return bytes;
-}
-function toHex(bytes: Uint8Array): string {
-  let hex = "";
-  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
-  return hex;
-}
-
-async function sha256Hex(text: string): Promise<string> {
-  const bytes = new TextEncoder().encode(text);
-  return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
 }
 
 function commentRow({ body, screenshot }: Content, author: Author) {
