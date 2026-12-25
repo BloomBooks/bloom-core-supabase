@@ -35,6 +35,10 @@
  * social is special too: its page is re-served as HTML (see asSocialPage).
  * So is opds: its feeds are re-served as XML (see asOpdsFeed).
  *
+ * opds answers only requests with a valid API key, at most 30 feed pages a
+ * minute per account, and serves feed pages from a cache shared by all
+ * accounts (see opds.js).
+ *
  * Every function we proxy to answers only requests carrying the
  * BLOOM_WORKER_SECRET that this worker adds (see supabaseHeaders).
  *
@@ -46,6 +50,7 @@
  */
 
 import { handleGateway } from "./gateway/index.js";
+import { handleOpds, isOpdsPath, OPDS_PATH } from "./opds.js";
 
 // The function names that this environment routes to Supabase: the
 // SUPABASE_FUNCTIONS array in wrangler.toml, which differs between staging and
@@ -113,12 +118,6 @@ function asOpdsFeed(response) {
   headers.delete("content-security-policy");
   return new Response(response.body, { status: response.status, headers });
 }
-
-// Restores the content type of the functions whose Supabase answers need it.
-const kResponseFixers = new Map([
-  ["social", asSocialPage],
-  ["opds", asOpdsFeed],
-]);
 
 // The only place fs may send us: path-style URLs into the four S3 buckets the
 // fs function maps its bucket names to (see kBuckets in
@@ -456,7 +455,11 @@ export default {
     const url = new URL(request.url);
     url.protocol = "https:";
     url.port = "";
-    // The public URL the client used (normalized to https), captured before we
+    // Every spelling of the opds path is opds (see isOpdsPath).
+    if (isOpdsPath(url.pathname) && supabaseFunctions(env).has("opds")) {
+      url.pathname = OPDS_PATH;
+    }
+    // The public URL the client used (normalized as above), captured before we
     // rewrite the host/path to the Supabase target below.
     const publicUrl = url.toString();
 
@@ -481,9 +484,22 @@ export default {
         url.search = fs.fnSearch;
         return handleFs(url, request, headers, fs);
       }
+      if (match[1] === "opds") {
+        // The key check and the limit come first; the function gets the
+        // request only when both pass, with the query string handleOpds gives.
+        const forward = (search, extra) => {
+          const fnPublicUrl = new URL(publicUrl);
+          fnPublicUrl.search = search;
+          url.search = search;
+          return proxy(url, request, {
+            ...supabaseHeaders(fnPublicUrl.toString(), env),
+            ...extra,
+          });
+        };
+        return asOpdsFeed(await handleOpds(request, env, ctx, publicUrl, forward));
+      }
       const response = await proxy(url, request, headers);
-      const fixResponse = kResponseFixers.get(match[1]);
-      return fixResponse ? fixResponse(response) : response;
+      return match[1] === "social" ? asSocialPage(response) : response;
     }
 
     // Not migrated: send to the Azure Functions app.

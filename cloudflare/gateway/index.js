@@ -39,7 +39,7 @@
  */
 
 import pixabay from "./pixabay.js";
-import { readKv, sha256Hex, writeKvLater } from "./kv.js";
+import { readKv, sha256Hex, writeKvLater } from "../kv.js";
 import { checkLogin, LOGIN_HEADERS } from "./login.js";
 
 // The registered services, by the name in the URL.
