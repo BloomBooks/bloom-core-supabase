@@ -583,6 +583,90 @@ Deno.test({
 });
 
 // ---------------------------------------------------------------------------
+// The rate limit of aiTranscripts
+// ---------------------------------------------------------------------------
+
+const kTranscriptPath = "/v1/aiTranscripts/11111111-2222-3333-4444-555555555555";
+
+// Sends a request to a worker with this TRANSCRIPT_LIMIT binding. Returns the
+// answer, and whether the request got as far as Supabase.
+async function askWithLimit(limiter: unknown, method: string, path: string) {
+  let response!: Response;
+  let reachedSupabase = false;
+  await withFetch(() => new Response("from Supabase"), null, async (c) => {
+    response = await get(
+      path,
+      { method, headers: { "cf-connecting-ip": "192.0.2.1" } },
+      {
+        ...env,
+        SUPABASE_FUNCTIONS: ["aiTranscripts", "subscriptionInfo"],
+        TRANSCRIPT_LIMIT: limiter,
+      }
+    );
+    reachedSupabase = c.fnRequest !== undefined;
+  });
+  return { response, reachedSupabase };
+}
+
+const refusing = { limit: () => Promise.resolve({ success: false }) };
+
+Deno.test("worker aiTranscripts - an address over its limit gets a 429, and Supabase is not asked", async () => {
+  const keys: string[] = [];
+  const allowing = {
+    limit: ({ key }: { key: string }) => {
+      keys.push(key);
+      return Promise.resolve({ success: true });
+    },
+  };
+  const within = await askWithLimit(allowing, "PUT", kTranscriptPath);
+  assertEquals(await within.response.text(), "from Supabase");
+  assertEquals(keys, ["192.0.2.1"]);
+
+  const over = await askWithLimit(refusing, "PUT", kTranscriptPath);
+  assertEquals(over.response.status, 429);
+  assertEquals(over.reachedSupabase, false);
+});
+
+Deno.test("worker aiTranscripts - the limit is only for sending a transcript", async () => {
+  for (const [method, path] of [
+    ["GET", kTranscriptPath],
+    ["PUT", "/v1/subscriptionInfo/x"],
+  ]) {
+    const { reachedSupabase } = await askWithLimit(refusing, method, path);
+    assert(reachedSupabase, `${method} ${path}`);
+  }
+});
+
+Deno.test("worker aiTranscripts - lets a transcript through, and says so in the log, when the limit does not work", async () => {
+  const failing = { limit: () => Promise.reject(new Error("out of order")) };
+  for (const limiter of [undefined, failing]) {
+    const errors = await loggedErrors(async () => {
+      const { reachedSupabase } = await askWithLimit(
+        limiter,
+        "PUT",
+        kTranscriptPath
+      );
+      assert(reachedSupabase);
+    });
+    assertEquals(errors.length, 1);
+    assert(errors[0].includes("rate limit"), errors[0]);
+  }
+});
+
+// What `run` writes to console.error.
+async function loggedErrors(run: () => Promise<void>): Promise<string[]> {
+  const errors: string[] = [];
+  const original = console.error;
+  console.error = (message: string) => errors.push(message);
+  try {
+    await run();
+  } finally {
+    console.error = original;
+  }
+  return errors;
+}
+
+// ---------------------------------------------------------------------------
 // Worker secret: the worker proves itself to fs; clients can't supply it and
 // it never reaches S3
 // ---------------------------------------------------------------------------

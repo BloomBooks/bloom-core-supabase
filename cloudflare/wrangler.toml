@@ -47,6 +47,15 @@ GATEWAY_REQUIRE_LOGIN = "true"
 binding = "GATEWAY_CACHE"
 id = "4cb143d919be4414a5c08bf60a4f26a3"
 
+# How many transcripts one IP address may send in a minute (see
+# refuseTooManyTranscripts in worker.js). Cloudflare counts in each of its locations separately.
+# The namespace_id is a number of our choosing, which no other limit in the
+# Cloudflare account may have.
+[[ratelimits]]
+name = "TRANSCRIPT_LIMIT"
+namespace_id = "1763901"
+simple = { limit = 30, period = 60 }
+
 # Workers logs: the gateway logs each request (service, cache hit or miss,
 # status). Traces stay off: a trace could record the provider request's URL,
 # which holds the key.
@@ -89,6 +98,12 @@ GATEWAY_REQUIRE_LOGIN = "true"
 [[env.staging.kv_namespaces]]
 binding = "GATEWAY_CACHE"
 id = "35122210d71e41dfb97b3d849b76f1f9"
+
+# As in production, with a count of its own.
+[[env.staging.ratelimits]]
+name = "TRANSCRIPT_LIMIT"
+namespace_id = "1763902"
+simple = { limit = 30, period = 60 }
 
 [env.staging.observability]
 enabled = true

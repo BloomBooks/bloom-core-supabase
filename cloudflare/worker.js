@@ -38,6 +38,9 @@
  * Every function we proxy to answers only requests carrying the
  * BLOOM_WORKER_SECRET that this worker adds (see supabaseHeaders).
  *
+ * aiTranscripts takes only so many uploads a minute from one address (see
+ * refuseTooManyTranscripts).
+ *
  * /v1/gateway/{service} is not proxied anywhere: the worker itself calls a
  * service we hold a key for (Pixabay so far), caching results in KV. See
  * gateway/index.js.
@@ -112,6 +115,28 @@ function asOpdsFeed(response) {
   headers.set("content-type", "application/xml; charset=utf-8");
   headers.delete("content-security-policy");
   return new Response(response.body, { status: response.status, headers });
+}
+
+// aiTranscripts takes files from anybody, without a login, so the
+// TRANSCRIPT_LIMIT binding (in wrangler.toml) limits how many one IP address
+// may send in a minute. Returns the 429 for an upload over the limit, and null
+// for any other request. When the limit doesn't work, the upload is let
+// through: missing a transcript is worse than taking one too many.
+async function refuseTooManyTranscripts(request, env) {
+  if (request.method !== "PUT") return null;
+  try {
+    const { success } = await env.TRANSCRIPT_LIMIT.limit({
+      key: request.headers.get("cf-connecting-ip"),
+    });
+    if (success) return null;
+  } catch (err) {
+    console.error(`The rate limit of aiTranscripts does not work: ${err.message}`);
+    return null;
+  }
+  return new Response("Too many transcripts. Try again in a minute.", {
+    status: 429,
+    headers: { "retry-after": "60" },
+  });
 }
 
 // Restores the content type of the functions whose Supabase answers need it.
@@ -468,6 +493,10 @@ export default {
     }
 
     if (match && supabaseFunctions(env).has(match[1])) {
+      if (match[1] === "aiTranscripts") {
+        const refusal = await refuseTooManyTranscripts(request, env);
+        if (refusal) return refusal;
+      }
       // Migrated: rewrite https://<host>/v1/<fn>/<rest>?<query>
       //     to https://<project>.supabase.co/functions/v1/<fn>/<rest>?<query>
       // For fs, <rest> and <query> lose any version first: the function
